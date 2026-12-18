@@ -9,6 +9,16 @@ mod test;
 #[cfg(test)]
 mod sequential_test;
 
+pub const BPS_DENOMINATOR: u32 = 10_000;
+pub const MAX_RECIPIENTS: u32 = 10;
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecipientShare {
+    pub address: Address,
+    pub share_bps: u32,
+}
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProjectState {
@@ -61,7 +71,10 @@ pub struct Project {
     pub accrued_yield: i128,
     pub arbiters: Vec<Address>,
     pub dispute_raised_at: u64,
+    pub use_global_arbiter_pool: bool,
+    pub sequential_milestones: bool,
     pub deadline: Option<u64>,
+    pub recipients: Option<Vec<RecipientShare>>,
 }
 
 #[contracttype]
@@ -289,7 +302,10 @@ impl TrustPayEscrow {
             accrued_yield: 0,
             arbiters,
             dispute_raised_at: 0,
+            use_global_arbiter_pool: false,
+            sequential_milestones: false,
             deadline: None,
+            recipients: None,
         };
 
         let count: u64 = env.storage().persistent().get(&DataKey::ProjectCount).unwrap_or(0);
@@ -304,6 +320,84 @@ impl TrustPayEscrow {
         );
         
         project_id
+    }
+
+    /// Creates a collaborative squad project with multi-recipient basis-point payout splits.
+    /// The first recipient in `recipients` is assigned as the lead freelancer (`project.freelancer`)
+    /// and receives any deterministic rounding remainder stroops so `sum(transfers) == payout_amount`.
+    pub fn create_collaborative_project(
+        env: Env,
+        client: Address,
+        recipients: Vec<RecipientShare>,
+        arbiter: Address,
+        token: Address,
+        milestone_amounts: Vec<i128>,
+        yield_enabled: bool,
+    ) -> u64 {
+        validate_recipients(&recipients);
+        let lead = recipients.get(0).unwrap().address;
+        let project_id = Self::create_project(
+            env.clone(),
+            client,
+            Some(lead),
+            arbiter,
+            token,
+            milestone_amounts,
+            yield_enabled,
+        );
+        let mut project: Project = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .unwrap();
+        project.recipients = Some(recipients.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::Project(project_id), &project);
+
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("squad")),
+            (project_id, recipients),
+        );
+
+        project_id
+    }
+
+    /// Configures or updates multi-recipient basis-point payout splits on an active project.
+    /// Requires client authorization, plus current lead freelancer co-signature once assigned.
+    pub fn set_project_recipients(env: Env, project_id: u64, recipients: Vec<RecipientShare>) {
+        validate_recipients(&recipients);
+        let mut project: Project = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .unwrap();
+        project.client.require_auth();
+        if let Some(ref freelancer) = project.freelancer {
+            freelancer.require_auth();
+        }
+        assert!(project.state == ProjectState::Active, "Project is not active");
+
+        let lead = recipients.get(0).unwrap().address;
+        project.freelancer = Some(lead);
+        project.recipients = Some(recipients.clone());
+        env.storage()
+            .persistent()
+            .set(&DataKey::Project(project_id), &project);
+
+        env.events().publish(
+            (symbol_short!("project"), symbol_short!("squad")),
+            (project_id, recipients),
+        );
+    }
+
+    pub fn get_project_recipients(env: Env, project_id: u64) -> Option<Vec<RecipientShare>> {
+        let project: Project = env
+            .storage()
+            .persistent()
+            .get(&DataKey::Project(project_id))
+            .unwrap();
+        project.recipients
     }
 
     /// Creates a project with an optional on-chain deadline timestamp.
@@ -645,10 +739,9 @@ impl TrustPayEscrow {
         assert!(project.remaining_amount >= milestone.amount, "Insufficient escrow balance");
         project.remaining_amount = project.remaining_amount.checked_sub(milestone.amount).expect("Remaining balance underflow");
 
-        // Release milestone funds to freelancer
-        let freelancer = project.freelancer.as_ref().expect("Freelancer not assigned yet");
+        // Release milestone funds to freelancer (or distribute across collaborative squad)
         let token_client = token::Client::new(&env, &project.token);
-        token_client.transfer(&env.current_contract_address(), freelancer, &milestone.amount);
+        distribute_freelancer_payout(&env, project_id, &project, &token_client, milestone.amount);
         let mut total_out = milestone.amount;
         
         // Check if all completed
@@ -723,10 +816,9 @@ impl TrustPayEscrow {
         assert!(project.remaining_amount >= milestone.amount, "Insufficient escrow balance");
         project.remaining_amount = project.remaining_amount.checked_sub(milestone.amount).expect("Remaining balance underflow");
 
-        // Release milestone funds directly to freelancer
-        let freelancer = project.freelancer.as_ref().expect("Freelancer not assigned yet");
+        // Release milestone funds directly to freelancer (or distribute across collaborative squad)
         let token_client = token::Client::new(&env, &project.token);
-        token_client.transfer(&env.current_contract_address(), freelancer, &milestone.amount);
+        distribute_freelancer_payout(&env, project_id, &project, &token_client, milestone.amount);
         let mut total_out = milestone.amount;
 
         // Check if all milestones completed and handle final project settlement & yield
@@ -1010,8 +1102,7 @@ fn execute_dispute_settlement(
         token_client.transfer(&env.current_contract_address(), &project.client, &client_amount);
     }
     if freelancer_amount > 0 {
-        let freelancer = project.freelancer.as_ref().expect("Freelancer not assigned yet");
-        token_client.transfer(&env.current_contract_address(), freelancer, &freelancer_amount);
+        distribute_freelancer_payout(env, project_id, &project, &token_client, freelancer_amount);
     }
 
     let mut total_out = total_resolution;
@@ -1045,6 +1136,106 @@ fn execute_dispute_settlement(
         (symbol_short!("project"), symbol_short!("resolved")),
         (project_id, client_amount, freelancer_amount),
     );
+}
+
+/// Validates collaborative squad recipient shares:
+/// - Must contain 1..=MAX_RECIPIENTS entries
+/// - Each share_bps must be strictly positive
+/// - No duplicate recipient addresses
+/// - Shares must sum to exactly BPS_DENOMINATOR (10_000)
+fn validate_recipients(recipients: &Vec<RecipientShare>) {
+    let len = recipients.len();
+    assert!(len > 0, "Recipients list cannot be empty");
+    assert!(len <= MAX_RECIPIENTS, "Exceeds maximum recipient count");
+
+    let mut total_bps: u32 = 0;
+    for i in 0..len {
+        let current = recipients.get(i).unwrap();
+        assert!(current.share_bps > 0, "Recipient share must be positive");
+        for j in (i + 1)..len {
+            let other = recipients.get(j).unwrap();
+            assert!(
+                current.address != other.address,
+                "Duplicate recipient address"
+            );
+        }
+        total_bps = total_bps
+            .checked_add(current.share_bps)
+            .expect("Basis points sum overflow");
+    }
+    assert!(
+        total_bps == BPS_DENOMINATOR,
+        "Recipient shares must sum to 10000 bps"
+    );
+}
+
+/// Computes an overflow-safe pro-rata share `floor(amount * share_bps / 10_000)` for any i128 >= 0.
+pub(crate) fn mul_bps(amount: i128, share_bps: u32) -> i128 {
+    assert!(amount >= 0, "Amount cannot be negative");
+    let bps = share_bps as i128;
+    let denom = BPS_DENOMINATOR as i128;
+    let whole = (amount / denom).checked_mul(bps).expect("Split overflow");
+    let rem = ((amount % denom).checked_mul(bps).expect("Split overflow")) / denom;
+    whole.checked_add(rem).expect("Split overflow")
+}
+
+/// Atomically distributes `payout_amount` across collaborative squad recipients (if configured),
+/// assigning any rounding remainder stroops deterministically to the lead recipient (`index 0`)
+/// so `sum(transfers) == payout_amount`. Falls back to direct single-freelancer transfer otherwise.
+fn distribute_freelancer_payout(
+    env: &Env,
+    project_id: u64,
+    project: &Project,
+    token_client: &token::Client,
+    payout_amount: i128,
+) {
+    if payout_amount <= 0 {
+        return;
+    }
+
+    let contract_addr = env.current_contract_address();
+    if let Some(ref recipients) = project.recipients {
+        let len = recipients.len();
+        assert!(len > 0, "Recipients list cannot be empty");
+
+        let mut non_lead_total: i128 = 0;
+        let mut non_lead_shares: Vec<i128> = Vec::new(env);
+        for i in 1..len {
+            let r = recipients.get(i).unwrap();
+            let share = mul_bps(payout_amount, r.share_bps);
+            non_lead_total = non_lead_total
+                .checked_add(share)
+                .expect("Split total overflow");
+            non_lead_shares.push_back(share);
+        }
+
+        // Deterministic remainder-stroop allocation to lead recipient (index 0)
+        let lead = recipients.get(0).unwrap();
+        let lead_share = payout_amount
+            .checked_sub(non_lead_total)
+            .expect("Split underflow");
+        if lead_share > 0 {
+            token_client.transfer(&contract_addr, &lead.address, &lead_share);
+        }
+        for i in 1..len {
+            let r = recipients.get(i).unwrap();
+            let share = non_lead_shares.get(i - 1).unwrap();
+            if share > 0 {
+                token_client.transfer(&contract_addr, &r.address, &share);
+            }
+        }
+
+        env.events().publish(
+            (symbol_short!("payout"), symbol_short!("split")),
+            (project_id, payout_amount, len),
+        );
+    } else {
+        let freelancer = project
+            .freelancer
+            .as_ref()
+            .expect("Freelancer not assigned yet");
+        token_client.transfer(&contract_addr, freelancer, &payout_amount);
+    }
 }
 
 /// Computes an overflow-safe 70/30 integer split for any non-negative i128 amount up to i128::MAX.

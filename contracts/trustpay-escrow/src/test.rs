@@ -2019,4 +2019,498 @@ fn test_extend_deadline_moves_expiry_forward() {
     assert_eq!(token_client.balance(&client_addr), 1000);
 }
 
+#[test]
+fn test_collaborative_project_milestone_payout_split() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let lead_dev = Address::generate(&env);
+    let contract_dev = Address::generate(&env);
+    let designer = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &2000);
+
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(RecipientShare {
+        address: lead_dev.clone(),
+        share_bps: 5_000,
+    });
+    recipients.push_back(RecipientShare {
+        address: contract_dev.clone(),
+        share_bps: 3_000,
+    });
+    recipients.push_back(RecipientShare {
+        address: designer.clone(),
+        share_bps: 2_000,
+    });
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_collaborative_project(
+        &client_addr,
+        &recipients,
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+
+    let project = escrow_client.get_project(&p_id);
+    assert_eq!(project.freelancer, Some(lead_dev.clone()));
+    assert_eq!(escrow_client.get_project_recipients(&p_id), Some(recipients));
+
+    // Submit and approve milestone 0 (1000 tokens -> 500 / 300 / 200)
+    let deliverable = String::from_str(&env, "ipfs://QmSquadMilestone0");
+    escrow_client.submit_milestone(&p_id, &0, &deliverable);
+    escrow_client.approve_milestone(&p_id, &0, &None);
+
+    assert_eq!(token_client.balance(&lead_dev), 500);
+    assert_eq!(token_client.balance(&contract_dev), 300);
+    assert_eq!(token_client.balance(&designer), 200);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 1000);
+    assert_eq!(token_client.balance(&contract_id), 1000);
+}
+
+#[test]
+fn test_collaborative_payout_deterministic_remainder_to_lead() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let lead = Address::generate(&env);
+    let member_b = Address::generate(&env);
+    let member_c = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    // 100 + 10 + 1 = 111 stroops across 3 milestones to test rounding remainders
+    token_admin_client.mint(&client_addr, &111);
+
+    // 3333 / 3333 / 3334 = 10_000 bps
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(RecipientShare {
+        address: lead.clone(),
+        share_bps: 3_333,
+    });
+    recipients.push_back(RecipientShare {
+        address: member_b.clone(),
+        share_bps: 3_333,
+    });
+    recipients.push_back(RecipientShare {
+        address: member_c.clone(),
+        share_bps: 3_334,
+    });
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(100);
+    amounts.push_back(10);
+    amounts.push_back(1);
+
+    let p_id = escrow_client.create_collaborative_project(
+        &client_addr,
+        &recipients,
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+
+    let d = String::from_str(&env, "ipfs://QmRemainder");
+    // Milestone 0: amount = 100 -> b=33, c=33, lead = 100 - 66 = 34
+    escrow_client.submit_milestone(&p_id, &0, &d);
+    escrow_client.approve_milestone(&p_id, &0, &None);
+    assert_eq!(token_client.balance(&lead), 34);
+    assert_eq!(token_client.balance(&member_b), 33);
+    assert_eq!(token_client.balance(&member_c), 33);
+
+    // Milestone 1: amount = 10 -> b=3, c=3, lead = 10 - 6 = 4
+    escrow_client.submit_milestone(&p_id, &1, &d);
+    escrow_client.approve_milestone(&p_id, &1, &None);
+    assert_eq!(token_client.balance(&lead), 38);
+    assert_eq!(token_client.balance(&member_b), 36);
+    assert_eq!(token_client.balance(&member_c), 36);
+
+    // Milestone 2: amount = 1 -> b=0, c=0, lead = 1 - 0 = 1
+    escrow_client.submit_milestone(&p_id, &2, &d);
+    escrow_client.approve_milestone(&p_id, &2, &None);
+    assert_eq!(token_client.balance(&lead), 39);
+    assert_eq!(token_client.balance(&member_b), 36);
+    assert_eq!(token_client.balance(&member_c), 36);
+
+    // Exact conservation: sum(transfers) == 111, zero dust left in escrow
+    assert_eq!(
+        token_client.balance(&lead)
+            + token_client.balance(&member_b)
+            + token_client.balance(&member_c),
+        111
+    );
+    assert_eq!(token_client.balance(&contract_id), 0);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 0);
+}
+
+#[test]
+fn test_collaborative_auto_release_and_dispute_split() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let lead = Address::generate(&env);
+    let teammate = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut recipients = Vec::new(&env);
+    recipients.push_back(RecipientShare {
+        address: lead.clone(),
+        share_bps: 6_000,
+    });
+    recipients.push_back(RecipientShare {
+        address: teammate.clone(),
+        share_bps: 4_000,
+    });
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(400);
+    amounts.push_back(600);
+
+    let p_id = escrow_client.create_collaborative_project(
+        &client_addr,
+        &recipients,
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+
+    // Auto-release milestone 0 (400 -> 240 lead, 160 teammate)
+    env.ledger().set_timestamp(1000);
+    let d = String::from_str(&env, "ipfs://QmSquadAutoRel");
+    escrow_client.submit_milestone(&p_id, &0, &d);
+    env.ledger().set_timestamp(1000 + 7 * 86_400);
+    escrow_client.auto_release_milestone(&p_id, &0, &None);
+
+    assert_eq!(token_client.balance(&lead), 240);
+    assert_eq!(token_client.balance(&teammate), 160);
+
+    // Dispute remaining 600: arbiter awards 199 to client, 401 to freelancer squad
+    // 401 * 4000 / 10000 = 160 to teammate, 401 - 160 = 241 to lead
+    escrow_client.raise_dispute(&client_addr, &p_id);
+    escrow_client.resolve_dispute(&p_id, &199, &401, &None);
+
+    assert_eq!(token_client.balance(&client_addr), 199);
+    assert_eq!(token_client.balance(&lead), 240 + 241);
+    assert_eq!(token_client.balance(&teammate), 160 + 160);
+    assert_eq!(token_client.balance(&contract_id), 0);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 0);
+}
+
+#[test]
+fn test_collaborative_recipients_validation_rejections() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &10_000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    // 1. Empty recipients list rejected
+    let empty: Vec<RecipientShare> = Vec::new(&env);
+    assert!(escrow_client
+        .try_create_collaborative_project(
+            &client_addr,
+            &empty,
+            &arbiter_addr,
+            &token_contract,
+            &amounts,
+            &false,
+        )
+        .is_err());
+
+    // 2. Sum != 10_000 rejected (too low)
+    let mut low = Vec::new(&env);
+    low.push_back(RecipientShare {
+        address: Address::generate(&env),
+        share_bps: 5_000,
+    });
+    low.push_back(RecipientShare {
+        address: Address::generate(&env),
+        share_bps: 4_999,
+    });
+    assert!(escrow_client
+        .try_create_collaborative_project(
+            &client_addr,
+            &low,
+            &arbiter_addr,
+            &token_contract,
+            &amounts,
+            &false,
+        )
+        .is_err());
+
+    // 3. Sum != 10_000 rejected (too high)
+    let mut high = Vec::new(&env);
+    high.push_back(RecipientShare {
+        address: Address::generate(&env),
+        share_bps: 6_000,
+    });
+    high.push_back(RecipientShare {
+        address: Address::generate(&env),
+        share_bps: 4_001,
+    });
+    assert!(escrow_client
+        .try_create_collaborative_project(
+            &client_addr,
+            &high,
+            &arbiter_addr,
+            &token_contract,
+            &amounts,
+            &false,
+        )
+        .is_err());
+
+    // 4. Zero share rejected
+    let mut zero_share = Vec::new(&env);
+    zero_share.push_back(RecipientShare {
+        address: Address::generate(&env),
+        share_bps: 10_000,
+    });
+    zero_share.push_back(RecipientShare {
+        address: Address::generate(&env),
+        share_bps: 0,
+    });
+    assert!(escrow_client
+        .try_create_collaborative_project(
+            &client_addr,
+            &zero_share,
+            &arbiter_addr,
+            &token_contract,
+            &amounts,
+            &false,
+        )
+        .is_err());
+
+    // 5. Duplicate recipient address rejected
+    let dup_addr = Address::generate(&env);
+    let mut dup = Vec::new(&env);
+    dup.push_back(RecipientShare {
+        address: dup_addr.clone(),
+        share_bps: 5_000,
+    });
+    dup.push_back(RecipientShare {
+        address: dup_addr,
+        share_bps: 5_000,
+    });
+    assert!(escrow_client
+        .try_create_collaborative_project(
+            &client_addr,
+            &dup,
+            &arbiter_addr,
+            &token_contract,
+            &amounts,
+            &false,
+        )
+        .is_err());
+
+    // 6. More than MAX_RECIPIENTS (11) rejected
+    let mut too_many = Vec::new(&env);
+    for i in 0..11u32 {
+        let bps = if i == 0 { 1_000 } else { 900 };
+        too_many.push_back(RecipientShare {
+            address: Address::generate(&env),
+            share_bps: bps,
+        });
+    }
+    assert!(escrow_client
+        .try_create_collaborative_project(
+            &client_addr,
+            &too_many,
+            &arbiter_addr,
+            &token_contract,
+            &amounts,
+            &false,
+        )
+        .is_err());
+
+    // 7. Exactly MAX_RECIPIENTS (10) succeeds
+    let mut max_ok = Vec::new(&env);
+    for _ in 0..10u32 {
+        max_ok.push_back(RecipientShare {
+            address: Address::generate(&env),
+            share_bps: 1_000,
+        });
+    }
+    let p_id = escrow_client.create_collaborative_project(
+        &client_addr,
+        &max_ok,
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+    assert_eq!(escrow_client.get_project_recipients(&p_id).unwrap().len(), 10);
+}
+
+#[test]
+fn test_set_project_recipients_on_unassigned_and_assigned_project() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    use soroban_sdk::IntoVal;
+
+    let env = Env::default();
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let lead = Address::generate(&env);
+    let teammate = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
+
+    env.mock_all_auths();
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    // Create unassigned project
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &None,
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+
+    let mut squad = Vec::new(&env);
+    squad.push_back(RecipientShare {
+        address: lead.clone(),
+        share_bps: 7_500,
+    });
+    squad.push_back(RecipientShare {
+        address: teammate.clone(),
+        share_bps: 2_500,
+    });
+
+    // Client alone can assign squad while unassigned
+    env.mock_auths(&[MockAuth {
+        address: &client_addr,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "set_project_recipients",
+            args: (p_id, squad.clone()).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    escrow_client.set_project_recipients(&p_id, &squad);
+
+    // Once assigned, client alone CANNOT alter recipients without lead freelancer co-sig
+    let mut updated_squad = Vec::new(&env);
+    updated_squad.push_back(RecipientShare {
+        address: lead.clone(),
+        share_bps: 5_000,
+    });
+    updated_squad.push_back(RecipientShare {
+        address: teammate.clone(),
+        share_bps: 5_000,
+    });
+
+    env.mock_auths(&[MockAuth {
+        address: &client_addr,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "set_project_recipients",
+            args: (p_id, updated_squad.clone()).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+    assert!(escrow_client
+        .try_set_project_recipients(&p_id, &updated_squad)
+        .is_err());
+
+    // With both client + lead co-signature, update succeeds
+    env.mock_auths(&[
+        MockAuth {
+            address: &client_addr,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "set_project_recipients",
+                args: (p_id, updated_squad.clone()).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+        MockAuth {
+            address: &lead,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "set_project_recipients",
+                args: (p_id, updated_squad.clone()).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+    ]);
+    escrow_client.set_project_recipients(&p_id, &updated_squad);
+
+    // Execute milestone and confirm updated 50/50 split
+    env.mock_all_auths();
+    let d = String::from_str(&env, "ipfs://QmUpdatedSquad");
+    escrow_client.submit_milestone(&p_id, &0, &d);
+    escrow_client.approve_milestone(&p_id, &0, &None);
+    assert_eq!(token_client.balance(&lead), 500);
+    assert_eq!(token_client.balance(&teammate), 500);
+}
+
+
 
