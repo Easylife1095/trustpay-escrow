@@ -3,6 +3,9 @@ use soroban_sdk::{
     contract, contractimpl, contracttype, symbol_short, token, Address, Env, String, Vec,
 };
 
+pub mod staking;
+pub use staking::{ArbiterBond, ArbiterStakingConfig, UNBONDING_COOLDOWN_SECS};
+
 #[cfg(test)]
 mod test;
 
@@ -79,8 +82,9 @@ pub enum DataKey {
     ApprovedArbiters,
     DisputeProposal(u64),
     LockedLiability(Address),
-    ClaimablePayout(Address, Address),
-    TotalClaimable(Address),
+    ArbiterStakingConfig,
+    ArbiterBond(Address),
+    DisputeVoters(u64),
 }
 
 #[contract]
@@ -163,6 +167,42 @@ impl TrustPayEscrow {
             }
         }
         env.storage().persistent().set(&DataKey::ApprovedArbiters, &new_list);
+    }
+
+    /// Configures protocol arbiter staking parameters (admin-only).
+    pub fn configure_arbiter_staking(
+        env: Env,
+        stake_token: Address,
+        min_arbiter_stake: i128,
+        inactivity_slash_bps: u32,
+    ) {
+        staking::configure_arbiter_staking(&env, stake_token, min_arbiter_stake, inactivity_slash_bps);
+    }
+
+    pub fn get_arbiter_staking_config(env: Env) -> Option<ArbiterStakingConfig> {
+        staking::get_arbiter_staking_config(&env)
+    }
+
+    /// Posts collateral stake to register/maintain status in ApprovedArbiters.
+    pub fn stake_arbiter(env: Env, arbiter: Address, amount: i128) {
+        staking::stake_arbiter(&env, arbiter, amount);
+    }
+
+    /// Initiates a 7-day unbonding cooldown and removes the arbiter from ApprovedArbiters.
+    /// Blocked while assigned to any unresolved disputed project.
+    pub fn request_unstake(env: Env, arbiter: Address) {
+        staking::request_unstake(&env, arbiter);
+    }
+
+    /// Withdraws staked collateral after the 7-day unbonding cooldown has elapsed
+    /// and no unresolved disputes remain assigned.
+    pub fn finalize_unstake(env: Env, arbiter: Address) -> i128 {
+        staking::finalize_unstake(&env, arbiter)
+    }
+
+    /// Returns on-chain staking metadata (bond, active disputes, unbonding unlock, rulings, slashed).
+    pub fn get_arbiter_info(env: Env, arbiter: Address) -> Option<ArbiterBond> {
+        staking::get_arbiter_info(&env, &arbiter)
     }
 
     pub fn set_project_arbiters(env: Env, project_id: u64, arbiters: Vec<Address>) {
@@ -1066,6 +1106,8 @@ impl TrustPayEscrow {
         project.dispute_raised_at = env.ledger().timestamp();
         env.storage().persistent().set(&DataKey::Project(project_id), &project);
 
+        staking::on_dispute_raised(&env, &project);
+
         env.events().publish(
             (symbol_short!("project"), symbol_short!("disputed")),
             (project_id, caller),
@@ -1093,6 +1135,10 @@ impl TrustPayEscrow {
             freelancer_amount,
             platform,
         );
+
+        let mut ruling_arbiters = Vec::new(&env);
+        ruling_arbiters.push_back(project.arbiter.clone());
+        staking::on_dispute_resolved_by_arbiters(&env, project_id, &project, &ruling_arbiters);
     }
 
     /// Multi-signature dispute resolution: requires authorization from 2 distinct approved arbiters
@@ -1120,6 +1166,11 @@ impl TrustPayEscrow {
             freelancer_amount,
             platform,
         );
+
+        let mut ruling_arbiters = Vec::new(&env);
+        ruling_arbiters.push_back(arbiter1);
+        ruling_arbiters.push_back(arbiter2);
+        staking::on_dispute_resolved_by_arbiters(&env, project_id, &project, &ruling_arbiters);
     }
 
     /// Asynchronous multi-arbiter voting: arbiters submit their vote on the settlement split.
@@ -1137,6 +1188,8 @@ impl TrustPayEscrow {
         let project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
         assert!(project.state == ProjectState::Disputed, "Project is not disputed");
         assert!(check_authorized_arbiter(&env, &project, &arbiter), "Caller is not an authorized arbiter");
+
+        staking::record_dispute_voter(&env, project_id, &arbiter);
 
         let existing_proposal_opt: Option<DisputeRulingProposal> = env
             .storage()
@@ -1157,6 +1210,12 @@ impl TrustPayEscrow {
                         client_amount,
                         freelancer_amount,
                         platform,
+                    );
+                    staking::on_dispute_resolved_by_arbiters(
+                        &env,
+                        project_id,
+                        &project,
+                        &proposal.votes,
                     );
                     return true;
                 } else {
@@ -1193,7 +1252,7 @@ impl TrustPayEscrow {
 
     /// 14-day inactivity timeout: if arbiters fail to rule within 14 days of raise_dispute,
     /// allows any party (client, freelancer, or relayer) to resolve the dispute by safely refunding
-    /// 50/50 or defaulting to a 100% client refund.
+    /// 50/50 or defaulting to a 100% client refund, and slashes non-voting assigned arbiters.
     pub fn resolve_dispute_timeout(
         env: Env,
         project_id: u64,
@@ -1234,6 +1293,8 @@ impl TrustPayEscrow {
             platform,
         );
 
+        staking::on_dispute_timeout_slash(&env, project_id, &project);
+
         env.events().publish(
             (symbol_short!("dispute"), symbol_short!("timeout")),
             (project_id, client_amount, freelancer_amount),
@@ -1263,7 +1324,7 @@ fn check_authorized_arbiter(env: &Env, project: &Project, arbiter: &Address) -> 
     false
 }
 
-fn treasury_recipient(env: &Env) -> Address {
+pub(crate) fn treasury_recipient(env: &Env) -> Address {
     env.storage()
         .persistent()
         .get(&DataKey::Treasury)
@@ -1447,7 +1508,7 @@ fn get_locked_liability(env: &Env, token: &Address) -> i128 {
         .unwrap_or(0)
 }
 
-fn add_locked_liability(env: &Env, token: &Address, amount: i128) {
+pub(crate) fn add_locked_liability(env: &Env, token: &Address, amount: i128) {
     assert!(amount >= 0, "Liability addition cannot be negative");
     let current = get_locked_liability(env, token);
     let updated = current.checked_add(amount).expect("Locked liability overflow");
@@ -1456,7 +1517,7 @@ fn add_locked_liability(env: &Env, token: &Address, amount: i128) {
         .set(&DataKey::LockedLiability(token.clone()), &updated);
 }
 
-fn sub_locked_liability(env: &Env, token: &Address, amount: i128) {
+pub(crate) fn sub_locked_liability(env: &Env, token: &Address, amount: i128) {
     assert!(amount >= 0, "Liability subtraction cannot be negative");
     let current = get_locked_liability(env, token);
     let updated = current.checked_sub(amount).expect("Locked liability underflow");
@@ -1465,75 +1526,7 @@ fn sub_locked_liability(env: &Env, token: &Address, amount: i128) {
         .set(&DataKey::LockedLiability(token.clone()), &updated);
 }
 
-fn get_claimable_payout(env: &Env, recipient: &Address, token: &Address) -> i128 {
-    env.storage()
-        .persistent()
-        .get(&DataKey::ClaimablePayout(recipient.clone(), token.clone()))
-        .unwrap_or(0)
-}
-
-fn get_total_claimable(env: &Env, token: &Address) -> i128 {
-    env.storage()
-        .persistent()
-        .get(&DataKey::TotalClaimable(token.clone()))
-        .unwrap_or(0)
-}
-
-fn add_total_claimable(env: &Env, token: &Address, amount: i128) {
-    assert!(amount >= 0, "Claimable addition cannot be negative");
-    let current = get_total_claimable(env, token);
-    let updated = current
-        .checked_add(amount)
-        .expect("Total claimable overflow");
-    env.storage()
-        .persistent()
-        .set(&DataKey::TotalClaimable(token.clone()), &updated);
-}
-
-fn sub_total_claimable(env: &Env, token: &Address, amount: i128) {
-    assert!(amount >= 0, "Claimable subtraction cannot be negative");
-    let current = get_total_claimable(env, token);
-    let updated = current
-        .checked_sub(amount)
-        .expect("Total claimable underflow");
-    env.storage()
-        .persistent()
-        .set(&DataKey::TotalClaimable(token.clone()), &updated);
-}
-
-fn credit_claimable_payout(env: &Env, recipient: &Address, token: &Address, amount: i128) {
-    assert!(amount > 0, "Claimable payout must be positive");
-    let key = DataKey::ClaimablePayout(recipient.clone(), token.clone());
-    let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
-    let updated = current
-        .checked_add(amount)
-        .expect("Claimable payout overflow");
-    env.storage().persistent().set(&key, &updated);
-    add_total_claimable(env, token, amount);
-}
-
-/// Attempts a direct push transfer via `try_transfer`. If the transfer fails (e.g. frozen account,
-/// revoked SAC authorization, or missing trustline), isolates the amount in `DataKey::ClaimablePayout`
-/// and emits `("payout", "escrowed")` so counterparty settlements are never blocked.
-fn push_or_escrow_payout(env: &Env, token: &Address, recipient: &Address, amount: i128) -> bool {
-    if amount <= 0 {
-        return true;
-    }
-    let token_client = token::Client::new(env, token);
-    let transfer_res = token_client.try_transfer(&env.current_contract_address(), recipient, &amount);
-    if matches!(transfer_res, Ok(Ok(()))) {
-        true
-    } else {
-        credit_claimable_payout(env, recipient, token, amount);
-        env.events().publish(
-            (symbol_short!("payout"), symbol_short!("escrowed")),
-            (recipient.clone(), token.clone(), amount),
-        );
-        false
-    }
-}
-
-fn assert_token_solvency(env: &Env, token: &Address) {
+pub(crate) fn assert_token_solvency(env: &Env, token: &Address) {
     let token_client = token::Client::new(env, token);
     let contract_balance = token_client.balance(&env.current_contract_address());
     let total_liability = get_locked_liability(env, token)

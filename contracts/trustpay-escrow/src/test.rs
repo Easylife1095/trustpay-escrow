@@ -2094,10 +2094,117 @@ mod mock_revocable_token {
 }
 
 #[test]
-fn test_frozen_client_dispute_50_50_does_not_block_freelancer_and_claims_later() {
-    use mock_revocable_token::{MockRevocableToken, MockRevocableTokenClient};
-    use soroban_sdk::{symbol_short, TryFromVal, Val};
+fn test_arbiter_staking_and_get_arbiter_info() {
+    let env = Env::default();
+    env.mock_all_auths();
 
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let token_id = env.register(MockRevocableToken, ());
+    let revocable_token = MockRevocableTokenClient::new(&env, &token_id);
+
+    let admin_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+
+    let token_admin = Address::generate(&env);
+    let stake_token = env.register_stellar_asset_contract_v2(token_admin).address();
+    let stake_admin_client = token::StellarAssetClient::new(&env, &stake_token);
+    let stake_token_client = token::Client::new(&env, &stake_token);
+
+    escrow_client.initialize(&admin_addr, &None);
+    escrow_client.configure_arbiter_staking(&stake_token, &1000, &2500);
+
+    let cfg = escrow_client.get_arbiter_staking_config().unwrap();
+    assert_eq!(cfg.stake_token, stake_token);
+    assert_eq!(cfg.min_arbiter_stake, 1000);
+    assert_eq!(cfg.inactivity_slash_bps, 2500);
+    assert_eq!(cfg.unbonding_period, UNBONDING_COOLDOWN_SECS);
+
+    stake_admin_client.mint(&arbiter_addr, &1500);
+
+    // Below min_arbiter_stake fails
+    assert!(escrow_client.try_stake_arbiter(&arbiter_addr, &999).is_err());
+    assert!(escrow_client.get_arbiter_info(&arbiter_addr).is_none());
+
+    // Posting min_arbiter_stake succeeds and adds arbiter to ApprovedArbiters
+    escrow_client.stake_arbiter(&arbiter_addr, &1000);
+    let info = escrow_client.get_arbiter_info(&arbiter_addr).unwrap();
+    assert_eq!(info.staked_amount, 1000);
+    assert_eq!(info.active_disputes_count, 0);
+    assert_eq!(info.unstake_unlock_at, 0);
+    assert_eq!(info.rulings_completed, 0);
+    assert_eq!(info.slashed_total, 0);
+    assert!(escrow_client.get_approved_arbiters().contains(&arbiter_addr));
+    assert_eq!(escrow_client.get_locked_liability(&stake_token), 1000);
+    assert_eq!(stake_token_client.balance(&contract_id), 1000);
+
+    // Topping up stake succeeds
+    escrow_client.stake_arbiter(&arbiter_addr, &500);
+    assert_eq!(escrow_client.get_arbiter_info(&arbiter_addr).unwrap().staked_amount, 1500);
+    assert_eq!(escrow_client.get_locked_liability(&stake_token), 1500);
+}
+
+#[test]
+fn test_arbiter_unbonding_cooldown_enforcement() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+
+    let token_admin = Address::generate(&env);
+    let stake_token = env.register_stellar_asset_contract_v2(token_admin).address();
+    let stake_admin_client = token::StellarAssetClient::new(&env, &stake_token);
+    let stake_token_client = token::Client::new(&env, &stake_token);
+
+    escrow_client.initialize(&admin_addr, &None);
+    escrow_client.configure_arbiter_staking(&stake_token, &1000, &2000);
+    stake_admin_client.mint(&arbiter_addr, &1000);
+
+    env.ledger().set_timestamp(10_000);
+    escrow_client.stake_arbiter(&arbiter_addr, &1000);
+    assert!(escrow_client.get_approved_arbiters().contains(&arbiter_addr));
+
+    // Cannot finalize before requesting unstake
+    assert!(escrow_client.try_finalize_unstake(&arbiter_addr).is_err());
+
+    // Request unstake -> immediately removed from ApprovedArbiters, cooldown set to +7 days
+    escrow_client.request_unstake(&arbiter_addr);
+    assert!(!escrow_client.get_approved_arbiters().contains(&arbiter_addr));
+    let expected_unlock = 10_000 + UNBONDING_COOLDOWN_SECS;
+    assert_eq!(
+        escrow_client.get_arbiter_info(&arbiter_addr).unwrap().unstake_unlock_at,
+        expected_unlock
+    );
+
+    // Duplicate unstake request fails
+    assert!(escrow_client.try_request_unstake(&arbiter_addr).is_err());
+
+    // Finalize 1 second before cooldown expires MUST fail
+    env.ledger().set_timestamp(expected_unlock - 1);
+    assert!(escrow_client.try_finalize_unstake(&arbiter_addr).is_err());
+
+    // Finalize once cooldown elapses succeeds and returns collateral
+    env.ledger().set_timestamp(expected_unlock);
+    let withdrawn = escrow_client.finalize_unstake(&arbiter_addr);
+    assert_eq!(withdrawn, 1000);
+    assert_eq!(stake_token_client.balance(&arbiter_addr), 1000);
+    assert_eq!(escrow_client.get_locked_liability(&stake_token), 0);
+
+    let info_after = escrow_client.get_arbiter_info(&arbiter_addr).unwrap();
+    assert_eq!(info_after.staked_amount, 0);
+    assert_eq!(info_after.unstake_unlock_at, 0);
+}
+
+#[test]
+fn test_arbiter_unstake_blocked_during_active_disputes() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -2113,10 +2220,15 @@ fn test_frozen_client_dispute_50_50_does_not_block_freelancer_and_claims_later()
     let arbiter_addr = Address::generate(&env);
 
     escrow_client.initialize(&admin_addr, &None);
-    revocable_token.mint(&client_addr, &1000);
+    escrow_client.configure_arbiter_staking(&token_contract, &1000, &2000);
+
+    token_admin_client.mint(&arbiter_addr, &1000);
+    token_admin_client.mint(&client_addr, &500);
+
+    escrow_client.stake_arbiter(&arbiter_addr, &1000);
 
     let mut amounts = Vec::new(&env);
-    amounts.push_back(1000);
+    amounts.push_back(500);
 
     let p_id = escrow_client.create_project(
         &client_addr,
@@ -2127,110 +2239,31 @@ fn test_frozen_client_dispute_50_50_does_not_block_freelancer_and_claims_later()
         &false,
     );
 
+    // Raising dispute locks arbiter against unstaking
+    env.ledger().set_timestamp(5_000);
     escrow_client.raise_dispute(&client_addr, &p_id);
-
-    // Regulated asset issuer freezes client's account/trustline before settlement
-    revocable_token.freeze(&client_addr);
-
-    // 50/50 dispute settlement MUST NOT be blocked by frozen client
-    escrow_client.resolve_dispute(&p_id, &500, &500, &None);
-
-    // Verify ("payout", "escrowed") event was emitted during resolve_dispute
-    let events = env.events().all();
-    let mut found_escrowed_event = false;
-    for (_, topics, _) in events.iter() {
-        if topics.len() == 2 {
-            let t0: Option<soroban_sdk::Symbol> =
-                soroban_sdk::Symbol::try_from_val(&env, &topics.get(0).unwrap()).ok();
-            let t1: Option<soroban_sdk::Symbol> =
-                soroban_sdk::Symbol::try_from_val(&env, &topics.get(1).unwrap()).ok();
-            if t0 == Some(symbol_short!("payout")) && t1 == Some(symbol_short!("escrowed")) {
-                found_escrowed_event = true;
-            }
-        }
-    }
-    let _ = Val::VOID;
-    assert!(found_escrowed_event, "Expected (payout, escrowed) event");
-
-    // Freelancer received their 50% immediately
-    assert_eq!(revocable_token.balance(&freelancer_addr), 500);
-    assert_eq!(revocable_token.balance(&client_addr), 0);
-
-    // Client's 50% is safely isolated in ClaimablePayout and tracked in solvency
-    assert_eq!(escrow_client.get_claimable_payout(&client_addr, &token_id), 500);
-    assert_eq!(escrow_client.get_total_claimable(&token_id), 500);
-    assert_eq!(escrow_client.get_locked_liability(&token_id), 0);
-    assert_eq!(revocable_token.balance(&contract_id), 500);
-    assert_eq!(escrow_client.get_project(&p_id).state, ProjectState::Completed);
-
-    // Claiming back to self while still frozen reverts and preserves claimable balance
-    assert!(escrow_client
-        .try_claim_pending_payout(&client_addr, &token_id, &None)
-        .is_err());
-    assert_eq!(escrow_client.get_claimable_payout(&client_addr, &token_id), 500);
-
-    // Once trustline/auth is restored, client claims their 50% successfully
-    revocable_token.unfreeze(&client_addr);
-    let claimed = escrow_client.claim_pending_payout(&client_addr, &token_id, &None);
-    assert_eq!(claimed, 500);
-    assert_eq!(revocable_token.balance(&client_addr), 500);
-    assert_eq!(escrow_client.get_claimable_payout(&client_addr, &token_id), 0);
-    assert_eq!(escrow_client.get_total_claimable(&token_id), 0);
-    assert_eq!(revocable_token.balance(&contract_id), 0);
-}
-
-#[test]
-fn test_claim_pending_payout_to_alternate_destination() {
-    use mock_revocable_token::{MockRevocableToken, MockRevocableTokenClient};
-
-    let env = Env::default();
-    env.mock_all_auths();
-
-    let contract_id = env.register(TrustPayEscrow, ());
-    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
-
-    let token_id = env.register(MockRevocableToken, ());
-    let revocable_token = MockRevocableTokenClient::new(&env, &token_id);
-
-    let admin_addr = Address::generate(&env);
-    let client_addr = Address::generate(&env);
-    let alt_wallet = Address::generate(&env);
-    let freelancer_addr = Address::generate(&env);
-    let arbiter_addr = Address::generate(&env);
-
-    escrow_client.initialize(&admin_addr, &None);
-    revocable_token.mint(&client_addr, &1000);
-
-    let mut amounts = Vec::new(&env);
-    amounts.push_back(1000);
-
-    let p_id = escrow_client.create_project(
-        &client_addr,
-        &Some(freelancer_addr.clone()),
-        &arbiter_addr,
-        &token_id,
-        &amounts,
-        &false,
+    assert_eq!(
+        escrow_client.get_arbiter_info(&arbiter_addr).unwrap().active_disputes_count,
+        1
     );
+    assert!(escrow_client.try_request_unstake(&arbiter_addr).is_err());
 
-    escrow_client.raise_dispute(&client_addr, &p_id);
-    revocable_token.freeze(&client_addr);
-    escrow_client.resolve_dispute(&p_id, &500, &500, &None);
+    // Resolving dispute clears active_disputes_count and increments rulings_completed
+    escrow_client.resolve_dispute(&p_id, &200, &300, &None);
+    let info = escrow_client.get_arbiter_info(&arbiter_addr).unwrap();
+    assert_eq!(info.active_disputes_count, 0);
+    assert_eq!(info.rulings_completed, 1);
 
-    // Client remains frozen, withdraws to an authorized alternate destination wallet
-    let claimed =
-        escrow_client.claim_pending_payout(&client_addr, &token_id, &Some(alt_wallet.clone()));
-    assert_eq!(claimed, 500);
-    assert_eq!(revocable_token.balance(&alt_wallet), 500);
-    assert_eq!(revocable_token.balance(&freelancer_addr), 500);
-    assert_eq!(escrow_client.get_claimable_payout(&client_addr, &token_id), 0);
-    assert_eq!(escrow_client.get_total_claimable(&token_id), 0);
+    // Unstake now succeeds after 7-day cooldown
+    escrow_client.request_unstake(&arbiter_addr);
+    env.ledger().set_timestamp(5_000 + UNBONDING_COOLDOWN_SECS);
+    assert_eq!(escrow_client.finalize_unstake(&arbiter_addr), 1000);
+    assert_eq!(token_client.balance(&arbiter_addr), 1000);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 0);
 }
 
 #[test]
-fn test_dispute_timeout_and_final_yield_pull_fallback() {
-    use mock_revocable_token::{MockRevocableToken, MockRevocableTokenClient};
-
+fn test_arbiter_14_day_inactivity_slashing_accounting() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -2241,58 +2274,46 @@ fn test_dispute_timeout_and_final_yield_pull_fallback() {
     let revocable_token = MockRevocableTokenClient::new(&env, &token_id);
 
     let admin_addr = Address::generate(&env);
-    let oracle_addr = Address::generate(&env);
     let treasury_addr = Address::generate(&env);
     let client_addr = Address::generate(&env);
     let freelancer_addr = Address::generate(&env);
-    let arbiter_addr = Address::generate(&env);
+    let arb1 = Address::generate(&env);
+    let arb2 = Address::generate(&env);
+    let arb3 = Address::generate(&env);
 
     escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
     escrow_client.set_treasury(&treasury_addr);
 
-    // Project 1: 14-day 50/50 dispute timeout with frozen freelancer + frozen treasury
-    revocable_token.mint(&client_addr, &1000);
+    escrow_client.initialize(&admin_addr, &None);
+    escrow_client.set_treasury(&treasury_addr);
+    // 20% (2000 bps) inactivity slash penalty, min stake 1000
+    escrow_client.configure_arbiter_staking(&token_contract, &1000, &2000);
+
+    token_admin_client.mint(&arb1, &1000);
+    token_admin_client.mint(&arb2, &1000);
+    token_admin_client.mint(&arb3, &1000);
+    token_admin_client.mint(&client_addr, &1000);
+
+    escrow_client.stake_arbiter(&arb1, &1000);
+    escrow_client.stake_arbiter(&arb2, &1000);
+    escrow_client.stake_arbiter(&arb3, &1000);
+
+    let mut panel = Vec::new(&env);
+    panel.push_back(arb1.clone());
+    panel.push_back(arb2.clone());
+    panel.push_back(arb3.clone());
+
     let mut amounts = Vec::new(&env);
     amounts.push_back(1000);
 
     env.ledger().set_timestamp(1000);
-    let p1 = escrow_client.create_project(
+    let p_id = escrow_client.create_project_multisig(
         &client_addr,
         &Some(freelancer_addr.clone()),
-        &arbiter_addr,
-        &token_id,
+        &panel,
+        &token_contract,
         &amounts,
-        &true,
-    );
-    revocable_token.mint(&oracle_addr, &100);
-    escrow_client.accrue_yield(&oracle_addr, &p1, &100);
-
-    escrow_client.raise_dispute(&client_addr, &p1);
-    revocable_token.freeze(&freelancer_addr);
-    revocable_token.freeze(&treasury_addr);
-
-    env.ledger().set_timestamp(1000 + 14 * 86_400);
-    escrow_client.resolve_dispute_timeout(&p1, &true, &None);
-
-    // Client received 500 principal + 70 yield = 570 immediately
-    assert_eq!(revocable_token.balance(&client_addr), 570);
-    // Freelancer's 500 and Treasury's 30 are escrowed in ClaimablePayout
-    assert_eq!(escrow_client.get_claimable_payout(&freelancer_addr, &token_id), 500);
-    assert_eq!(escrow_client.get_claimable_payout(&treasury_addr, &token_id), 30);
-    assert_eq!(escrow_client.get_total_claimable(&token_id), 530);
-    assert_eq!(revocable_token.balance(&contract_id), 530);
-
-    // Project 2: Final milestone approval with yield enabled while client is frozen
-    revocable_token.unfreeze(&freelancer_addr);
-    revocable_token.unfreeze(&treasury_addr);
-    revocable_token.mint(&client_addr, &1000);
-    let p2 = escrow_client.create_project(
-        &client_addr,
-        &Some(freelancer_addr.clone()),
-        &arbiter_addr,
-        &token_id,
-        &amounts,
-        &true,
+        &false,
     );
     revocable_token.mint(&oracle_addr, &100);
     escrow_client.accrue_yield(&oracle_addr, &p2, &100);
@@ -2318,63 +2339,55 @@ fn test_dispute_timeout_and_final_yield_pull_fallback() {
     assert_eq!(revocable_token.balance(&contract_id), 0);
 }
 
-#[test]
-fn test_claim_pending_payout_auth_and_zero_balance_guards() {
-    use mock_revocable_token::{MockRevocableToken, MockRevocableTokenClient};
-    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
-    use soroban_sdk::IntoVal;
-
-    let env = Env::default();
-    let contract_id = env.register(TrustPayEscrow, ());
-    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
-
-    let token_id = env.register(MockRevocableToken, ());
-    let revocable_token = MockRevocableTokenClient::new(&env, &token_id);
-
-    let admin_addr = Address::generate(&env);
-    let client_addr = Address::generate(&env);
-    let freelancer_addr = Address::generate(&env);
-    let attacker_addr = Address::generate(&env);
-    let arbiter_addr = Address::generate(&env);
-
-    env.mock_all_auths();
-    escrow_client.initialize(&admin_addr, &None);
-    revocable_token.mint(&client_addr, &1000);
-
-    let mut amounts = Vec::new(&env);
-    amounts.push_back(1000);
-
-    let p_id = escrow_client.create_project(
-        &client_addr,
-        &Some(freelancer_addr.clone()),
-        &arbiter_addr,
-        &token_id,
-        &amounts,
-        &false,
-    );
+    // Raise dispute: all 3 assigned arbiters have active_disputes_count == 1
     escrow_client.raise_dispute(&client_addr, &p_id);
-    revocable_token.freeze(&client_addr);
-    escrow_client.resolve_dispute(&p_id, &500, &500, &None);
+    assert_eq!(escrow_client.get_arbiter_info(&arb1).unwrap().active_disputes_count, 1);
+    assert_eq!(escrow_client.get_arbiter_info(&arb2).unwrap().active_disputes_count, 1);
+    assert_eq!(escrow_client.get_arbiter_info(&arb3).unwrap().active_disputes_count, 1);
 
-    // Zero-balance account cannot claim
-    assert!(escrow_client
-        .try_claim_pending_payout(&freelancer_addr, &token_id, &None)
-        .is_err());
+    // Only arb1 casts a ruling vote; arb2 and arb3 abandon the dispute completely
+    let resolved = escrow_client.submit_dispute_ruling(&arb1, &p_id, &500, &500, &None);
+    assert!(!resolved);
 
-    // Attacker authorizing instead of recipient cannot steal client's claimable payout
-    env.mock_auths(&[MockAuth {
-        address: &attacker_addr,
-        invoke: &MockAuthInvoke {
-            contract: &contract_id,
-            fn_name: "claim_pending_payout",
-            args: (client_addr.clone(), token_id.clone(), Some(attacker_addr.clone())).into_val(&env),
-            sub_invokes: &[],
-        },
-    }]);
-    assert!(escrow_client
-        .try_claim_pending_payout(&client_addr, &token_id, &Some(attacker_addr.clone()))
-        .is_err());
-    assert_eq!(escrow_client.get_claimable_payout(&client_addr, &token_id), 500);
+    // Advance 14 days and execute timeout settlement
+    env.ledger().set_timestamp(1000 + 14 * 86_400);
+    escrow_client.resolve_dispute_timeout(&p_id, &true, &None);
+
+    // Escrow settled 50/50 cleanly
+    assert_eq!(token_client.balance(&client_addr), 500);
+    assert_eq!(token_client.balance(&freelancer_addr), 500);
+
+    // arb1 voted -> 0 slash, retains 1000 bond and ApprovedArbiters status
+    let info1 = escrow_client.get_arbiter_info(&arb1).unwrap();
+    assert_eq!(info1.staked_amount, 1000);
+    assert_eq!(info1.slashed_total, 0);
+    assert_eq!(info1.active_disputes_count, 0);
+    assert!(escrow_client.get_approved_arbiters().contains(&arb1));
+
+    // arb2 and arb3 cast zero votes -> each slashed 20% (200), left with 800, removed from ApprovedArbiters
+    let info2 = escrow_client.get_arbiter_info(&arb2).unwrap();
+    assert_eq!(info2.staked_amount, 800);
+    assert_eq!(info2.slashed_total, 200);
+    assert_eq!(info2.active_disputes_count, 0);
+    assert!(!escrow_client.get_approved_arbiters().contains(&arb2));
+
+    let info3 = escrow_client.get_arbiter_info(&arb3).unwrap();
+    assert_eq!(info3.staked_amount, 800);
+    assert_eq!(info3.slashed_total, 200);
+    assert_eq!(info3.active_disputes_count, 0);
+    assert!(!escrow_client.get_approved_arbiters().contains(&arb3));
+
+    // Treasury received 400 slashed tokens; remaining contract balance == remaining bonds (2600)
+    assert_eq!(token_client.balance(&treasury_addr), 400);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 2600);
+    assert_eq!(token_client.balance(&contract_id), 2600);
+
+    // Slashed arbiter can still unbond remaining 800 after 7-day cooldown
+    escrow_client.request_unstake(&arb2);
+    env.ledger().set_timestamp(1000 + 14 * 86_400 + UNBONDING_COOLDOWN_SECS);
+    assert_eq!(escrow_client.finalize_unstake(&arb2), 800);
+    assert_eq!(token_client.balance(&arb2), 800);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 1800);
 }
 
 
