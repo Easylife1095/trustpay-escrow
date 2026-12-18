@@ -7,6 +7,7 @@ import cookieParser from 'cookie-parser';
 
 import { logger, stream } from './shared/utils/logger.js';
 import { correlationMiddleware, getRequestId } from './shared/middleware/correlation.js';
+import { csrfProtection } from './shared/middleware/csrf.js';
 import { AppError } from './shared/utils/errors.js';
 import analyticsRouter from './modules/analytics/analytics.routes.js';
 import authRouter from './modules/auth/auth.routes.js';
@@ -19,7 +20,11 @@ import messageRouter from './modules/messages/message.router.js';
 import disputesRouter from './modules/disputes/dispute.routes.js';
 import blendRouter from './modules/blend/blend.routes.js';
 import { redisCache } from './config/redis.js';
+import { prisma } from './config/prisma.js';
 import { env } from './config/env.js';
+import { defaultIndexer } from './services/indexer.service.js';
+import { realtimeService } from './services/realtime.service.js';
+import { getOpenApiSpec, renderApiDocsHtml } from './docs/openapi.js';
 
 export const app = express();
 app.set('trust proxy', 1);
@@ -33,9 +38,27 @@ const corsOptions: cors.CorsOptions = {
     }
   },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
+  allowedHeaders: [
+    'Content-Type',
+    'Authorization',
+    'X-Request-Id',
+    'X-Requested-With',
+    'X-CSRF-Token',
+  ],
   credentials: true,
 };
+
+export function redactSensitiveUrl(rawUrl: string): string {
+  if (!rawUrl || !rawUrl.includes('?')) return rawUrl;
+  return rawUrl.replace(/([?&](?:token|ticket)=)[^&#]*/gi, '$1[REDACTED]');
+}
+
+morgan.token('redacted-url', (req: express.Request) =>
+  redactSensitiveUrl(req.originalUrl || req.url || '')
+);
+
+const MORGAN_REDACTED_COMBINED =
+  ':remote-addr - :remote-user [:date[clf]] ":method :redacted-url HTTP/:http-version" :status :res[content-length] ":referrer" ":user-agent"';
 
 app.use(correlationMiddleware);
 app.use(cors(corsOptions));
@@ -61,6 +84,22 @@ const authLimiter = rateLimit({
 app.use(limiter);
 app.use(express.json({ limit: env.maxJsonBodySize }));
 app.use(express.urlencoded({ limit: env.maxJsonBodySize, extended: true }));
+app.use(csrfProtection);
+
+// OpenAPI 3.1 Specification & Non-Production Interactive Docs (#482)
+app.get('/api/openapi.json', (_req, res) => {
+  res.json(getOpenApiSpec());
+});
+
+if (env.nodeEnv !== 'production') {
+  app.get('/api/docs', (_req, res) => {
+    res.setHeader(
+      'Content-Security-Policy',
+      "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: https:; font-src 'self' data: https://cdn.jsdelivr.net https://fonts.gstatic.com; connect-src 'self'"
+    );
+    res.type('text/html').send(renderApiDocsHtml('/api/openapi.json'));
+  });
+}
 
 // Feature Domain Module Routes
 app.use('/api/analytics', analyticsRouter);
