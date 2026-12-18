@@ -56,6 +56,7 @@ model Project {
   yieldEarnedClient   Decimal?      @default(0) @map("yield_earned_client") @db.Decimal
   yieldEarnedPlatform Decimal?      @default(0) @map("yield_earned_platform") @db.Decimal
   blendPoolAddress    String?       @map("blend_pool_address")
+  retainerConfig      Json?         @map("retainer_config")
   createdAt           DateTime      @default(now()) @map("created_at") @db.Timestamptz
 
   // Relations
@@ -70,6 +71,7 @@ model Project {
   messages      Message[]
   reviews       Review[]
 
+  @@unique([contractId, projectIdOnchain], map: "uq_projects_contract_onchain_id")
   @@map("projects")
 }
 
@@ -77,26 +79,35 @@ model Project {
 // 3. Milestones Model (mirrors supabase 'milestones' table)
 // ==============================================================================
 model Milestone {
-  id              String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  projectId       String    @map("project_id") @db.Uuid
-  milestoneIndex  Int       @map("milestone_index")
-  title           String
-  description     String?
-  amount          Decimal   @db.Decimal
-  status          String?   @default("pending") // pending | submitted | in_revision | approved | disputed
-  dueDate         DateTime? @map("due_date") @db.Timestamptz
-  revisionLimit   Int?      @default(0) @map("revision_limit")
-  revisionsRemaining Int?   @map("revisions_remaining")
-  deliverableType String?   @map("deliverable_type")
-  submittedAt     DateTime? @map("submitted_at") @db.Timestamptz
-  autoReleaseAt   DateTime? @map("auto_release_at") @db.Timestamptz
-  lastReminderDay Int?      @default(0) @map("last_reminder_day")
-  createdAt       DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  projectId           String    @map("project_id") @db.Uuid
+  milestoneIndex      Int       @map("milestone_index")
+  title               String
+  description         String?
+  amount              Decimal   @db.Decimal
+  status              String?   @default("pending") // pending | submitted | in_revision | approved | disputed
+  startDate           DateTime? @map("start_date") @db.Date
+  dueDate             DateTime? @map("due_date") @db.Timestamptz
+  dependsOn           Int[]     @default([]) @map("depends_on")
+  revisionLimit       Int?      @default(0) @map("revision_limit")
+  revisionsRemaining  Int?      @map("revisions_remaining")
+  revisionNote        String?   @map("revision_note")
+  revisionChecklist   Json?     @default("[]") @map("revision_checklist")
+  revisionAttachments Json?     @default("[]") @map("revision_attachments")
+  deliverableType     String?   @map("deliverable_type")
+  deliverableHash     String?   @map("deliverable_hash")
+  deliverableUrl      String?   @map("deliverable_url")
+  deliverableNotes    String?   @map("deliverable_notes")
+  submittedAt         DateTime? @map("submitted_at") @db.Timestamptz
+  autoReleaseAt       DateTime? @map("auto_release_at") @db.Timestamptz
+  lastReminderDay     Int?      @default(0) @map("last_reminder_day")
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   // Relations
   project  Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
   disputes Dispute[]
 
+  @@unique([projectId, milestoneIndex], map: "uq_milestones_project_index")
   @@index([status, autoReleaseAt], map: "idx_milestones_auto_release")
   @@map("milestones")
 }
@@ -156,6 +167,7 @@ model ProjectFile {
   fileUrl    String    @map("file_url")
   fileType   String?   @map("file_type")
   fileSize   BigInt?   @map("file_size")
+  sha256     String?   @map("sha256")
   uploadedBy String?   @map("uploaded_by") @db.Uuid
   createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
@@ -177,13 +189,17 @@ model Proposal {
   coverNote         String    @map("cover_note")
   portfolioUrl      String?   @map("portfolio_url")
   status            String?   @default("pending") // pending | accepted | denied
+  counterOffer      Json?     @map("counter_offer")
+  negotiationStatus String?   @default("none") @map("negotiation_status") // none | countered | accepted | declined
   createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
 
   // Relations
   project Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
+  @@unique([projectId, freelancerAddress], map: "uq_proposals_project_freelancer")
   @@index([projectId], map: "idx_proposals_project_id")
   @@index([freelancerAddress], map: "idx_proposals_freelancer_address")
+  @@index([negotiationStatus], map: "idx_proposals_negotiation_status")
   @@map("proposals")
 }
 

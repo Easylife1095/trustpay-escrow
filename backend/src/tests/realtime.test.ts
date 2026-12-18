@@ -92,7 +92,9 @@ describe('🛡️ Participant Authorization & Real-Time Push Gateway (SSE)', () 
         return {
           select: vi.fn().mockReturnThis(),
           eq: vi.fn().mockReturnThis(),
-          order: vi.fn().mockResolvedValue({
+          order: vi.fn().mockReturnThis(),
+          lt: vi.fn().mockReturnThis(),
+          limit: vi.fn().mockResolvedValue({
             data: [
               {
                 id: 'msg-1',

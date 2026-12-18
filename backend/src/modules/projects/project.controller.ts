@@ -1,6 +1,10 @@
 import { Request, Response } from 'express';
+import { supabase } from '../../config/supabase.js';
+import { env } from '../../config/env.js';
+import { redisCache } from '../../config/redis.js';
 import { logger } from '../../shared/utils/logger.js';
 import {
+  milestoneArraySchema,
   normalizeStellarAddress,
   PROJECT_STATUSES,
   projectSchema,
@@ -370,6 +374,58 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
       }
     }
 
+    // 2b. Idempotency-Key replay check (#359)
+    const rawIdempotencyKey = (req.header('Idempotency-Key') || req.header('idempotency-key') || '').trim();
+    const scopedIdempotencyKey = rawIdempotencyKey ? `${clientAddress}:${rawIdempotencyKey}` : '';
+    if (scopedIdempotencyKey) {
+      const existingProjectId = await getIdempotentProjectId(scopedIdempotencyKey);
+      if (existingProjectId) {
+        const { data: existingProject } = await supabase
+          .from('projects')
+          .select('*')
+          .eq('id', existingProjectId)
+          .maybeSingle();
+        if (existingProject && existingProject.client_id === userId) {
+          const enriched = await loadEnrichedProjectResponse(existingProject, clientAddress, freelancer_address || null);
+          return res.status(200).json({
+            message: 'Project already exists (idempotent replay)',
+            idempotent: true,
+            project: enriched,
+          });
+        }
+      }
+    }
+
+    // 2c. On-chain binding uniqueness & Soroban RPC verification (#359, #360)
+    const effectiveContractId = contract_id || (project_id_onchain !== undefined ? env.escrowContractId : undefined);
+    if (project_id_onchain !== undefined) {
+      const existingBound = await findExistingProjectByOnchainBinding(effectiveContractId, project_id_onchain);
+      if (existingBound) {
+        if (existingBound.client_id === userId) {
+          const enriched = await loadEnrichedProjectResponse(existingBound, clientAddress, freelancer_address || null);
+          return res.status(200).json({
+            message: 'Project already exists for this on-chain escrow',
+            idempotent: true,
+            project: enriched,
+          });
+        }
+        return res.status(409).json({
+          error: 'Conflict: (contract_id, project_id_onchain) is already linked to another project',
+        });
+      }
+
+      const verification = await verifyOnChainProjectBinding({
+        contractId: effectiveContractId,
+        projectIdOnchain: project_id_onchain,
+        expectedClientAddress: clientAddress,
+        expectedBudget: budget,
+      });
+      if (!verification.ok) {
+        return res.status(verification.status).json({ error: verification.error });
+      }
+    }
+
+    // 3. Insert into projects table (never silently strip on-chain/token columns on error — #359)
     const projectPayload: Record<string, any> = {
       title,
       description,
@@ -384,8 +440,11 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
     };
 
     if (freelancerUserId) projectPayload.freelancer_id = freelancerUserId;
-    if (contract_id) projectPayload.contract_id = contract_id;
-    if (project_id_onchain !== undefined) projectPayload.project_id_onchain = project_id_onchain;
+    if (effectiveContractId) projectPayload.contract_id = effectiveContractId;
+    if (project_id_onchain !== undefined) {
+      projectPayload.project_id_onchain =
+        typeof project_id_onchain === 'bigint' ? project_id_onchain.toString() : project_id_onchain;
+    }
     if (yield_enabled !== undefined) projectPayload.yield_enabled = yield_enabled;
     if (estimated_yield !== undefined && estimated_yield > 0) projectPayload.estimated_yield = estimated_yield;
     if (blend_pool_address) projectPayload.blend_pool_address = blend_pool_address;
@@ -479,14 +538,7 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
 
     return res.status(201).json({
       message: 'Project created successfully',
-      project: {
-        ...newProject,
-        client_address: clientAddress,
-        freelancer_address: freelancer_address || null,
-        milestones: createdMilestones || [],
-        files: createdFiles || [],
-        attachments: (createdFiles || []).map((f: any) => f.file_url || f.file_name),
-      },
+      project: enrichedProject,
     });
   } catch (err: any) {
     return sendServerError(res, 'Failed to create project', err);
@@ -636,7 +688,7 @@ export const updateProject = async (req: AuthenticatedRequest, res: Response): P
       return res.status(400).json({ error: 'No updatable fields provided' });
     }
 
-    const participants = await getProjectParticipants(id, ['status', 'contract_id', 'project_id_onchain']);
+    const participants = await getProjectParticipants(id, ['status', 'contract_id', 'project_id_onchain', 'budget']);
     if (!participants) {
       return res.status(404).json({ error: 'Project not found' });
     }
@@ -690,6 +742,24 @@ export const updateProject = async (req: AuthenticatedRequest, res: Response): P
       } else if (!BINDABLE_STATUSES.includes(currentStatus)) {
         return res.status(409).json({ error: `project_id_onchain cannot be bound while project is '${currentStatus}'` });
       } else {
+        const effectiveContractId = updatePayload.contract_id ?? project.contract_id ?? env.escrowContractId;
+        const alreadyClaimed = await findExistingProjectByOnchainBinding(effectiveContractId, project_id_onchain, id);
+        if (alreadyClaimed) {
+          return res.status(409).json({
+            error: 'Conflict: (contract_id, project_id_onchain) is already linked to another project',
+          });
+        }
+
+        const verification = await verifyOnChainProjectBinding({
+          contractId: effectiveContractId,
+          projectIdOnchain: project_id_onchain,
+          expectedClientAddress: actor,
+          expectedBudget: project.budget,
+        });
+        if (!verification.ok) {
+          return res.status(verification.status).json({ error: verification.error });
+        }
+
         updatePayload.project_id_onchain =
           typeof project_id_onchain === 'bigint' ? project_id_onchain.toString() : project_id_onchain;
       }

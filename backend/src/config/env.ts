@@ -42,6 +42,9 @@ interface Config {
   jwtExpiresIn: string;
   sorobanRpcUrl: string;
   escrowContractId: string;
+  blendPoolContractId: string;
+  blendCacheTtlSeconds: number;
+  blendRpcTimeoutMs: number;
   indexerPollIntervalMs: number;
   indexerEnabled: boolean;
   corsOrigins: string[];
@@ -65,6 +68,9 @@ export const env: Config = {
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
   sorobanRpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org',
   escrowContractId: process.env.ESCROW_CONTRACT_ID || 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC',
+  blendPoolContractId: process.env.BLEND_POOL_CONTRACT_ID || '',
+  blendCacheTtlSeconds: parseInt(process.env.BLEND_CACHE_TTL_SECONDS || '300', 10),
+  blendRpcTimeoutMs: parseInt(process.env.BLEND_RPC_TIMEOUT_MS || '5000', 10),
   indexerPollIntervalMs: parseInt(process.env.INDEXER_POLL_INTERVAL_MS || '5000', 10),
   indexerEnabled: process.env.INDEXER_ENABLED !== 'false',
   corsOrigins: parseCorsOrigins(process.env.CORS_ORIGINS),

@@ -6,6 +6,9 @@ use soroban_sdk::{
 #[cfg(test)]
 mod test;
 
+#[cfg(test)]
+mod sequential_test;
+
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProjectState {
@@ -174,6 +177,26 @@ impl TrustPayEscrow {
             (symbol_short!("project"), symbol_short!("arbiters")),
             (project_id, arbiters),
         );
+    }
+
+    /// Opts a project into (or out of) the global ApprovedArbiters pool.
+    /// When disabled (the default), only the project's own arbiters may rule.
+    pub fn set_use_global_arbiter_pool(env: Env, project_id: u64, enabled: bool) {
+        let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+        project.client.require_auth();
+        assert!(project.state == ProjectState::Active, "Project is not active");
+        project.use_global_arbiter_pool = enabled;
+        env.storage().persistent().set(&DataKey::Project(project_id), &project);
+    }
+
+    /// Enables or disables sequential milestone submission for an active project.
+    /// When enabled, milestone `k` cannot be submitted until milestone `k - 1` is approved.
+    pub fn set_sequential_mode(env: Env, project_id: u64, enabled: bool) {
+        let mut project: Project = env.storage().persistent().get(&DataKey::Project(project_id)).unwrap();
+        project.client.require_auth();
+        assert!(project.state == ProjectState::Active, "Project is not active");
+        project.sequential_milestones = enabled;
+        env.storage().persistent().set(&DataKey::Project(project_id), &project);
     }
 
     pub fn is_authorized_arbiter(env: Env, project_id: u64, arbiter: Address) -> bool {
@@ -548,6 +571,14 @@ impl TrustPayEscrow {
         freelancer.require_auth();
         assert!(project.state == ProjectState::Active, "Project is not active");
         assert!(deliverable_hash.len() > 0, "Deliverable hash cannot be empty");
+
+        if project.sequential_milestones && milestone_index > 0 {
+            let previous = project.milestones.get(milestone_index - 1).unwrap();
+            assert!(
+                previous.state == MilestoneState::Approved,
+                "Previous milestone must be approved first"
+            );
+        }
         
         let mut milestone = project.milestones.get(milestone_index).unwrap();
         assert!(
@@ -934,10 +965,13 @@ fn check_authorized_arbiter(env: &Env, project: &Project, arbiter: &Address) -> 
             return true;
         }
     }
-    if let Some(approved) = env.storage().persistent().get::<DataKey, Vec<Address>>(&DataKey::ApprovedArbiters) {
-        for a in approved.iter() {
-            if a == *arbiter {
-                return true;
+    // The global pool is only a fallback for projects that explicitly opt in.
+    if project.use_global_arbiter_pool {
+        if let Some(approved) = env.storage().persistent().get::<DataKey, Vec<Address>>(&DataKey::ApprovedArbiters) {
+            for a in approved.iter() {
+                if a == *arbiter {
+                    return true;
+                }
             }
         }
     }

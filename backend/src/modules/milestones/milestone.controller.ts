@@ -6,6 +6,8 @@ import {
   milestoneArraySchema,
   updateMilestoneStatusSchema,
   requestRevisionSchema,
+  validateMilestoneBudgetSum,
+  validateMilestoneDependencies,
 } from '../../shared/utils/validators.js';
 import { buildProjectLink, createNotification } from '../notifications/notification.service.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
@@ -123,7 +125,7 @@ export const createMilestone = async (req: AuthenticatedRequest, res: Response):
       });
     }
 
-    const participants = await getProjectParticipants(String(projectId));
+    const participants = await getProjectParticipants(String(projectId), ['budget']);
     if (!participants) {
       return res.status(404).json({ error: 'Project not found' });
     }
@@ -133,12 +135,52 @@ export const createMilestone = async (req: AuthenticatedRequest, res: Response):
       return res.status(403).json({ error: 'Forbidden: only the project client may create milestones' });
     }
 
-    const milestonesToInsert = validationResult.data.map((m) => ({
+    const { data: existingMilestones, error: existingErr } = await supabase
+      .from('milestones')
+      .select('id, milestone_index, amount, depends_on')
+      .eq('project_id', projectId);
+
+    if (existingErr) {
+      logger.error('Error loading existing milestones for invariant check:', existingErr);
+      return res.status(500).json({ error: 'Failed to validate existing milestones' });
+    }
+
+    const existingList = existingMilestones || [];
+    const normalizedIncoming = validationResult.data.map((m, idx) => ({
+      ...m,
+      milestone_index: m.milestone_index ?? existingList.length + idx,
+      depends_on: Array.isArray(m.depends_on) ? m.depends_on : [],
+    }));
+
+    const combinedMilestones = [
+      ...existingList.map((m: any, idx: number) => ({
+        milestone_index: m.milestone_index ?? idx,
+        amount: Number(m.amount),
+        depends_on: Array.isArray(m.depends_on) ? m.depends_on : [],
+      })),
+      ...normalizedIncoming,
+    ];
+
+    if (participants.project.budget !== undefined && participants.project.budget !== null) {
+      const sumCheck = validateMilestoneBudgetSum(participants.project.budget, combinedMilestones);
+      if (!sumCheck.valid) {
+        return res.status(400).json({ error: sumCheck.error });
+      }
+    }
+
+    const dagCheck = validateMilestoneDependencies(combinedMilestones);
+    if (!dagCheck.valid) {
+      return res.status(400).json({ error: dagCheck.error });
+    }
+
+    const milestonesToInsert = normalizedIncoming.map((m) => ({
       project_id: projectId,
       milestone_index: m.milestone_index,
       title: m.title,
       description: m.description,
       amount: m.amount,
+      start_date: m.start_date || null,
+      depends_on: m.depends_on,
       due_date: m.due_date,
       revision_limit: m.revision_limit,
       deliverable_type: m.deliverable_type,
@@ -219,8 +261,51 @@ export const updateMilestoneStatus = async (req: AuthenticatedRequest, res: Resp
       });
     }
 
+    // For funded on-chain projects, verify Soroban Milestone.state before accepting direct
+    // off-chain 'approved' or 'submitted' writes (#360).
+    const onchainProjectId = participants.project?.project_id_onchain;
+    if (
+      onchainProjectId !== null &&
+      onchainProjectId !== undefined &&
+      (status === 'approved' || status === 'submitted')
+    ) {
+      const expectedStates = status === 'approved' ? (['Approved'] as const) : (['Submitted', 'Approved'] as const);
+      const verification = await verifyOnChainMilestoneState({
+        contractId: participants.project?.contract_id,
+        projectIdOnchain: onchainProjectId,
+        milestoneIndex: Number(milestone.milestone_index ?? 0),
+        expectedStates: [...expectedStates],
+      });
+      if (!verification.ok) {
+        return res.status(verification.status).json({ error: verification.error });
+      }
+    }
+
     const updatePayload: Record<string, any> = { status };
     if (status === 'submitted') {
+      // Enforce sequential dependency ordering (#366): every prerequisite in depends_on must be approved.
+      const dependsOn: number[] = Array.isArray(milestone.depends_on) ? milestone.depends_on : [];
+      if (dependsOn.length > 0) {
+        const { data: siblingMilestones, error: depErr } = await supabase
+          .from('milestones')
+          .select('id, milestone_index, status, title')
+          .eq('project_id', milestone.project_id);
+
+        if (depErr) {
+          logger.error(`Error loading prerequisite milestones for ${id}:`, depErr);
+          return res.status(500).json({ error: 'Failed to verify milestone dependencies' });
+        }
+
+        const byIndex = new Map((siblingMilestones || []).map((m: any) => [m.milestone_index, m]));
+        const unmet = dependsOn.filter((depIdx) => byIndex.get(depIdx)?.status !== 'approved');
+        if (unmet.length > 0) {
+          return res.status(409).json({
+            error: `Cannot submit milestone before prerequisite milestone(s) [${unmet.join(', ')}] are approved`,
+            blocking_milestones: unmet,
+          });
+        }
+      }
+
       const now = new Date();
       updatePayload.submitted_at = now.toISOString();
       updatePayload.auto_release_at = new Date(now.getTime() + AUTO_RELEASE_WINDOW_MS).toISOString();

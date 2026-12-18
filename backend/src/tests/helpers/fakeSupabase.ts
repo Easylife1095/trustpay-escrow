@@ -195,6 +195,26 @@ export class FakeSupabase {
   from(table: string) {
     return new FakeQuery(this, table);
   }
+
+  storage = {
+    from: (bucket: string) => ({
+      createSignedUploadUrl: async (path: string) => {
+        const injected = this.takeFailure(`storage:${bucket}`, 'createSignedUploadUrl');
+        if (injected) {
+          return { data: null, error: injected };
+        }
+        const token = `signed-token-${randomUUID()}`;
+        return {
+          data: {
+            signedUrl: `https://placeholder.supabase.co/storage/v1/upload/sign/${bucket}/${path}?token=${token}`,
+            token,
+            path,
+          },
+          error: null,
+        };
+      },
+    }),
+  };
 }
 
 export const fakeSupabase = new FakeSupabase();

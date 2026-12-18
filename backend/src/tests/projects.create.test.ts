@@ -9,6 +9,7 @@ vi.mock('../config/supabase.js', async () => {
 });
 
 const { app } = await import('../app.js');
+const { clearProjectIdempotencyStore } = await import('../modules/projects/project.controller.js');
 
 const baseBody = {
   title: 'Escrowed build',
@@ -144,5 +145,110 @@ describe('POST /api/projects — no arbitrary-user fallback (#342)', () => {
     expect(res.status).toBe(500);
     expect(projects()).toHaveLength(0);
     vi.restoreAllMocks();
+  });
+});
+
+describe('POST /api/projects — atomic multi-table creation & idempotency (#359)', () => {
+  beforeEach(() => {
+    clearProjectIdempotencyStore();
+    fakeSupabase.reset({ users: USERS, projects: [], milestones: [], project_files: [] });
+  });
+
+  it('rolls back the parent project row when milestone insertion fails', async () => {
+    fakeSupabase.failNext('milestones', 'insert', { code: '23514', message: 'milestone constraint violation' });
+
+    const res = await create(CLIENT, {
+      milestones: [
+        { title: 'Phase 1', amount: 250 },
+        { title: 'Phase 2', amount: 250 },
+      ],
+    });
+
+    expect(res.status).toBe(500);
+    expect(res.body.error).toContain('Failed to create project milestones');
+    expect(projects()).toHaveLength(0);
+    expect(fakeSupabase.table('milestones')).toHaveLength(0);
+  });
+
+  it('rolls back parent project and milestones when attachment insertion fails', async () => {
+    fakeSupabase.failNext('project_files', 'insert', { code: '42P01', message: 'attachment insert failed' });
+
+    const res = await create(CLIENT, {
+      milestones: [{ title: 'Deliverable 1', amount: 500 }],
+      attachments: [{ name: 'spec.pdf', url: 'https://example.com/spec.pdf' }],
+    });
+
+    expect(res.status).toBe(500);
+    expect(res.body.error).toContain('Failed to attach project files');
+    expect(projects()).toHaveLength(0);
+    expect(fakeSupabase.table('milestones')).toHaveLength(0);
+    expect(fakeSupabase.table('project_files')).toHaveLength(0);
+  });
+
+  it('never silently strips contract_id, project_id_onchain, token, or token_address on column error', async () => {
+    fakeSupabase.failNext('projects', 'insert', {
+      code: 'PGRST204',
+      message: "Could not find the 'retainer_config' column of 'projects' in the schema cache",
+    });
+
+    const res = await create(CLIENT, {
+      contract_id: 'CESCROW_STRICT',
+      project_id_onchain: 42,
+      token: 'USDC',
+      token_address: 'CTOKEN_USDC',
+      retainer_config: { cadence: 'monthly' },
+    });
+
+    expect(res.status).toBe(500);
+    // Must not have fallen back to a second stripped insert
+    expect(projects()).toHaveLength(0);
+    const projectInsertLogs = fakeSupabase.log.filter((l) => l.table === 'projects' && l.op === 'insert');
+    expect(projectInsertLogs).toHaveLength(1);
+    expect(projectInsertLogs[0].payload[0]).toMatchObject({
+      contract_id: 'CESCROW_STRICT',
+      project_id_onchain: 42,
+      token: 'USDC',
+      token_address: 'CTOKEN_USDC',
+    });
+  });
+
+  it('handles duplicate POST /api/projects with the same (contract_id, project_id_onchain) idempotently', async () => {
+    const payload = {
+      contract_id: 'CESCROW_IDEMP',
+      project_id_onchain: 77,
+      milestones: [{ title: 'M1', amount: 500 }],
+    };
+
+    const first = await create(CLIENT, payload);
+    expect(first.status).toBe(201);
+    expect(projects()).toHaveLength(1);
+
+    const retry = await create(CLIENT, payload);
+    expect(retry.status).toBe(200);
+    expect(retry.body.idempotent).toBe(true);
+    expect(retry.body.project.id).toBe(first.body.project.id);
+    expect(projects()).toHaveLength(1);
+  });
+
+  it('handles duplicate POST /api/projects with the same Idempotency-Key header safely', async () => {
+    const first = await request(app)
+      .post('/api/projects')
+      .set('Authorization', bearer(CLIENT))
+      .set('Idempotency-Key', 'req-key-001')
+      .send(baseBody);
+
+    expect(first.status).toBe(201);
+    expect(projects()).toHaveLength(1);
+
+    const retry = await request(app)
+      .post('/api/projects')
+      .set('Authorization', bearer(CLIENT))
+      .set('Idempotency-Key', 'req-key-001')
+      .send(baseBody);
+
+    expect(retry.status).toBe(200);
+    expect(retry.body.idempotent).toBe(true);
+    expect(retry.body.project.id).toBe(first.body.project.id);
+    expect(projects()).toHaveLength(1);
   });
 });

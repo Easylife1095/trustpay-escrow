@@ -2,17 +2,60 @@ import { randomUUID } from 'crypto';
 import { logger } from '../../shared/utils/logger.js';
 import { buildProjectLink, createNotification } from '../notifications/notification.service.js';
 
-export const checkAndProcessTimelockReminders = async (
-  options?: AutoReleaseLockOptions
-): Promise<boolean> => {
-  const lockManager = options?.lockManager ?? distributedLock;
-  const lockKey = options?.lockKey ?? AUTO_RELEASE_LOCK_KEY;
-  const lockTtlMs = options?.lockTtlMs ?? DEFAULT_LOCK_TTL_MS;
-  const ownerToken = options?.ownerToken ?? randomUUID();
+/** Ordered from most urgent to earliest so the most urgent eligible enabled window wins. */
+export const TIMELOCK_REMINDER_WINDOWS: ReminderWindow[] = [
+  {
+    interval: '2h',
+    marker: 7,
+    maxHoursRemaining: 2,
+    buildCopy: (milestoneTitle, projectTitle) => ({
+      title: 'Urgent Final Warning: 2 Hours to Auto-Release 🚨',
+      message: `Urgent: Milestone '${milestoneTitle}' for project '${projectTitle}' will automatically release escrow funds to the freelancer within 2 hours if no action is taken.`,
+    }),
+  },
+  {
+    interval: '24h',
+    marker: 6,
+    maxHoursRemaining: 24,
+    buildCopy: (milestoneTitle, projectTitle) => ({
+      title: 'Final Warning: 24 Hours to Auto-Release 🚨',
+      message: `Final Warning: Milestone '${milestoneTitle}' for project '${projectTitle}' will automatically release escrow funds to the freelancer in 24 hours if no action is taken.`,
+    }),
+  },
+  {
+    interval: '3d',
+    marker: 4,
+    maxHoursRemaining: 72,
+    buildCopy: (milestoneTitle, projectTitle) => ({
+      title: 'Milestone Review Reminder (3 Days Left) ⏳',
+      message: `Milestone '${milestoneTitle}' for project '${projectTitle}' has 3 days remaining before escrow funds are automatically released.`,
+    }),
+  },
+  {
+    interval: '7d',
+    marker: 1,
+    maxHoursRemaining: 168,
+    buildCopy: (milestoneTitle, projectTitle) => ({
+      title: 'Milestone Submitted — 7-Day Review Window Started ⏳',
+      message: `Milestone '${milestoneTitle}' for project '${projectTitle}' has entered its 7-day auto-release review window.`,
+    }),
+  },
+];
 
-  const lease = await lockManager.acquireOrRenew(lockKey, ownerToken, lockTtlMs);
-  if (!lease) {
-    return false;
+async function enrichMilestonesWithProjects(milestones: any[]): Promise<any[]> {
+  if (!milestones || milestones.length === 0) return [];
+
+  const projectIds = [...new Set(milestones.map((m) => m.project_id).filter(Boolean))];
+  if (projectIds.length === 0) return milestones;
+
+  const { data: projects, error: pErr } = await supabase
+    .from('projects')
+    .select('id, title, client_id, freelancer_id')
+    .in('id', projectIds);
+
+  if (pErr || !projects) {
+    logger.error('Error fetching projects for milestones enrichment:', pErr);
+    return milestones;
   }
 
   try {
@@ -36,36 +79,32 @@ export const checkAndProcessTimelockReminders = async (
     for (const milestone of activeMilestones) {
       if (!milestone.submitted_at) continue;
       const submittedAtMs = new Date(milestone.submitted_at).getTime();
-      const daysElapsed = Math.floor((now - submittedAtMs) / (1000 * 60 * 60 * 24));
+      const autoReleaseMs = milestone.auto_release_at
+        ? new Date(milestone.auto_release_at).getTime()
+        : submittedAtMs + SEVEN_DAYS_MS;
+      const hoursRemaining = (autoReleaseMs - now) / (1000 * 60 * 60);
+
+      // Already expired — auto-release worker handles it.
+      if (!Number.isFinite(hoursRemaining) || hoursRemaining <= 0) continue;
+
       const lastReminderDay = milestone.last_reminder_day || 0;
       const clientAddress = milestone.projects?.client?.stellar_address;
       const projectTitle = milestone.projects?.title || 'Project';
 
       if (!clientAddress) continue;
 
-      let targetReminderDay = 0;
-      let title = '';
-      let message = '';
+      const prefs = await getUserNotificationPreferences(clientAddress);
 
-      if (daysElapsed >= 6 && lastReminderDay < 6) {
-        targetReminderDay = 6;
-        title = 'Final Warning: 24 Hours to Auto-Release 🚨';
-        message = `Final Warning: Milestone '${milestone.title}' for project '${projectTitle}' will automatically release escrow funds to the freelancer in 24 hours if no action is taken.`;
-      } else if (daysElapsed >= 5 && lastReminderDay < 5) {
-        targetReminderDay = 5;
-        title = 'Urgent Milestone Reminder (2 Days Left) ⚠️';
-        message = `Milestone '${milestone.title}' for project '${projectTitle}' was submitted 5 days ago. You have 2 days left to review or request revisions before funds auto-release.`;
-      } else if (daysElapsed >= 4 && lastReminderDay < 4) {
-        targetReminderDay = 4;
-        title = 'Milestone Review Reminder (3 Days Left) ⏳';
-        message = `Milestone '${milestone.title}' for project '${projectTitle}' has 3 days remaining before escrow funds are automatically released.`;
-      } else if (daysElapsed >= 3 && lastReminderDay < 3) {
-        targetReminderDay = 3;
-        title = 'Milestone Review Reminder (4 Days Left) ⏳';
-        message = `Milestone '${milestone.title}' for project '${projectTitle}' was submitted 3 days ago. You have 4 days remaining to review the work.`;
-      }
+      const selectedWindow = TIMELOCK_REMINDER_WINDOWS.find(
+        (w) =>
+          hoursRemaining <= w.maxHoursRemaining &&
+          lastReminderDay < w.marker &&
+          prefs.intervals[w.interval] === true
+      );
 
-      if (targetReminderDay > 0) {
+      if (selectedWindow) {
+        const { title, message } = selectedWindow.buildCopy(milestone.title, projectTitle);
+
         await createNotification({
           recipient_address: clientAddress,
           sender_address: milestone.projects?.freelancer?.stellar_address || undefined,
@@ -76,9 +115,14 @@ export const checkAndProcessTimelockReminders = async (
           link: buildProjectLink(milestone.project_id),
         });
 
-        await milestoneRepository.updateLastReminderDay(milestone.id, targetReminderDay);
+        await supabase
+          .from('milestones')
+          .update({ last_reminder_day: selectedWindow.marker })
+          .eq('id', milestone.id);
 
-        logger.info(`Sent Day ${targetReminderDay} timelock reminder to client for milestone ${milestone.id}`);
+        logger.info(
+          `Sent '${selectedWindow.interval}' timelock reminder (marker ${selectedWindow.marker}) to client for milestone ${milestone.id}`
+        );
       }
     }
     return true;

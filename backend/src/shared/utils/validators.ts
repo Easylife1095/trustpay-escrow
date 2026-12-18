@@ -2,6 +2,365 @@ import { z } from 'zod';
 import { StrKey } from '@stellar/stellar-sdk';
 
 /**
+ * 1 unit = 10,000,000 stroops (7-decimal Stellar/Soroban fixed-point precision).
+ */
+export const STROOPS_PER_UNIT = 10_000_000n;
+
+/**
+ * Converts a non-negative decimal number or numeric string into exact 7-decimal stroops.
+ * Uses string decimal normalization to avoid IEEE-754 floating-point drift (e.g. 0.1 + 0.2 = 0.3).
+ */
+export function toStroops(amount: number | string): bigint {
+  const num = typeof amount === 'string' ? Number(amount.trim()) : amount;
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error(`Invalid monetary amount: ${String(amount)}`);
+  }
+  const fixed = num.toFixed(7);
+  const [wholePart, fracPart = '0000000'] = fixed.split('.');
+  return BigInt(wholePart) * STROOPS_PER_UNIT + BigInt(fracPart.padEnd(7, '0').slice(0, 7));
+}
+
+/** Sums an array of milestone-like items in exact 7-decimal stroops. */
+export function sumStroops(items: ReadonlyArray<{ amount: number | string }>): bigint {
+  return items.reduce((acc, item) => acc + toStroops(item.amount), 0n);
+}
+
+/** Converts exact stroops back into a JS number with at most 7 decimal places. */
+export function fromStroops(stroops: bigint): number {
+  const whole = stroops / STROOPS_PER_UNIT;
+  const frac = (stroops < 0n ? -stroops : stroops) % STROOPS_PER_UNIT;
+  return Number(`${whole}.${frac.toString().padStart(7, '0')}`);
+}
+
+/**
+ * Validates that the sum of milestone amounts equals the project budget
+ * within exact 7-decimal Stellar stroop precision (#366).
+ */
+export function validateMilestoneBudgetSum(
+  budget: number | string,
+  milestones: ReadonlyArray<{ amount: number | string }>
+): { valid: boolean; error?: string; budgetStroops?: bigint; milestoneSumStroops?: bigint } {
+  try {
+    const budgetStroops = toStroops(budget);
+    const milestoneSumStroops = sumStroops(milestones);
+    if (budgetStroops !== milestoneSumStroops) {
+      return {
+        valid: false,
+        budgetStroops,
+        milestoneSumStroops,
+        error: `Milestone amounts sum (${fromStroops(milestoneSumStroops)}) does not match project budget (${fromStroops(budgetStroops)})`,
+      };
+    }
+    return { valid: true, budgetStroops, milestoneSumStroops };
+  } catch (err: any) {
+    return { valid: false, error: err?.message || 'Invalid milestone amount or budget' };
+  }
+}
+
+/**
+ * Validates that milestone `depends_on` references are within `[0..N-1]`,
+ * contain no self-references, and form a valid acyclic DAG (#366).
+ */
+export function validateMilestoneDependencies(
+  milestones: ReadonlyArray<{ milestone_index?: number; depends_on?: number[] | null }>
+): { valid: boolean; error?: string } {
+  const n = milestones.length;
+  if (n === 0) return { valid: true };
+
+  const adjacency = new Map<number, number[]>();
+  const indexSet = new Set<number>();
+
+  for (let i = 0; i < n; i++) {
+    const idx = milestones[i].milestone_index ?? i;
+    if (!Number.isInteger(idx) || idx < 0) {
+      return { valid: false, error: `Invalid milestone_index '${idx}': must be a non-negative integer` };
+    }
+    if (indexSet.has(idx)) {
+      return { valid: false, error: `Duplicate milestone_index '${idx}' in milestone list` };
+    }
+    indexSet.add(idx);
+  }
+
+  for (let i = 0; i < n; i++) {
+    const idx = milestones[i].milestone_index ?? i;
+    const rawDeps = milestones[i].depends_on;
+    if (rawDeps === undefined || rawDeps === null) {
+      adjacency.set(idx, []);
+      continue;
+    }
+    if (!Array.isArray(rawDeps)) {
+      return { valid: false, error: `Milestone ${idx} depends_on must be an array of milestone indices` };
+    }
+
+    const deps: number[] = [];
+    for (const dep of rawDeps) {
+      if (!Number.isInteger(dep) || dep < 0 || dep >= n || !indexSet.has(dep)) {
+        return {
+          valid: false,
+          error: `Milestone ${idx} has out-of-bounds dependency index ${dep} (valid range: 0..${n - 1})`,
+        };
+      }
+      if (dep === idx) {
+        return {
+          valid: false,
+          error: `Cyclic milestone dependency detected: milestone ${idx} cannot depend on itself`,
+        };
+      }
+      deps.push(dep);
+    }
+    adjacency.set(idx, deps);
+  }
+
+  // 3-color DFS cycle detection: 0 = unvisited, 1 = visiting, 2 = visited
+  const state = new Map<number, number>();
+  const stack: number[] = [];
+
+  const dfs = (node: number): string | null => {
+    state.set(node, 1);
+    stack.push(node);
+
+    for (const dep of adjacency.get(node) || []) {
+      const depState = state.get(dep) ?? 0;
+      if (depState === 1) {
+        const cycleStart = stack.indexOf(dep);
+        const cyclePath = [...stack.slice(cycleStart), dep].join(' -> ');
+        return `Cyclic milestone dependency detected: ${cyclePath}`;
+      }
+      if (depState === 0) {
+        const err = dfs(dep);
+        if (err) return err;
+      }
+    }
+
+    stack.pop();
+    state.set(node, 2);
+    return null;
+  };
+
+  for (const idx of indexSet) {
+    if ((state.get(idx) ?? 0) === 0) {
+      const cycleError = dfs(idx);
+      if (cycleError) {
+        return { valid: false, error: cycleError };
+      }
+    }
+  }
+
+  return { valid: true };
+}
+
+// ==============================================================================
+// File Upload & Attachment Security Validators (#368)
+// ==============================================================================
+
+export const MAX_UPLOAD_FILE_SIZE_BYTES = 25 * 1024 * 1024; // 25 MB
+export const SHA256_HEX_REGEX = /^[a-fA-F0-9]{64}$/;
+
+export const BLOCKED_EXECUTABLE_EXTENSIONS = new Set([
+  '.exe',
+  '.sh',
+  '.bat',
+  '.cmd',
+  '.com',
+  '.msi',
+  '.ps1',
+  '.vbs',
+  '.vbe',
+  '.scr',
+  '.pif',
+  '.dll',
+  '.jar',
+  '.app',
+  '.dmg',
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.php',
+  '.jsp',
+]);
+
+export const ALLOWED_UPLOAD_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'application/pdf',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/zip',
+  'application/x-zip-compressed',
+  'application/gzip',
+  'video/mp4',
+  'video/webm',
+  'audio/mpeg',
+]);
+
+export const ALLOWED_UPLOAD_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.pdf',
+  '.txt',
+  '.md',
+  '.csv',
+  '.json',
+  '.doc',
+  '.docx',
+  '.xlsx',
+  '.zip',
+  '.gz',
+  '.mp4',
+  '.webm',
+  '.mp3',
+]);
+
+function extractLowerExtension(nameOrPath: string): string {
+  const clean = nameOrPath.split('?')[0].split('#')[0].trim().toLowerCase();
+  const lastDot = clean.lastIndexOf('.');
+  if (lastDot <= 0 || lastDot === clean.length - 1) return '';
+  return clean.slice(lastDot);
+}
+
+/** Validates a filename against path traversal and blocked executable extensions (#368). */
+export function isSafeFileName(fileName: string): { valid: boolean; reason?: string } {
+  const trimmed = fileName.trim();
+  if (!trimmed || trimmed.length > 255) {
+    return { valid: false, reason: 'File name must be between 1 and 255 characters' };
+  }
+  if (trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\')) {
+    return { valid: false, reason: 'File name must not contain path traversal characters' };
+  }
+  const ext = extractLowerExtension(trimmed);
+  if (ext && BLOCKED_EXECUTABLE_EXTENSIONS.has(ext)) {
+    return { valid: false, reason: `Executable or active file extension '${ext}' is not allowed` };
+  }
+  return { valid: true };
+}
+
+/**
+ * Validates that an attachment/deliverable URL uses a safe scheme (`https:` or `ipfs:`)
+ * and does not point to a blocked executable extension (#368).
+ */
+export function isSafeAttachmentUrl(rawUrl: string): { valid: boolean; reason?: string } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) {
+    return { valid: false, reason: 'Attachment URL must be between 1 and 2048 characters' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, reason: 'Attachment URL must be a valid https:// or ipfs:// URL' };
+  }
+
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== 'https:' && protocol !== 'ipfs:') {
+    return {
+      valid: false,
+      reason: `Disallowed URL scheme '${protocol}'. Only https:// and ipfs:// URLs are permitted`,
+    };
+  }
+
+  const ext = extractLowerExtension(parsed.pathname);
+  if (ext && BLOCKED_EXECUTABLE_EXTENSIONS.has(ext)) {
+    return {
+      valid: false,
+      reason: `Executable or active file extension '${ext}' is not allowed in attachment URLs`,
+    };
+  }
+
+  return { valid: true };
+}
+
+export const sha256Schema = z
+  .string()
+  .trim()
+  .regex(SHA256_HEX_REGEX, 'sha256 must be a valid 64-character hexadecimal digest');
+
+const safeAttachmentUrlSchema = z
+  .string()
+  .trim()
+  .min(1, 'Attachment URL is required')
+  .superRefine((val, ctx) => {
+    const check = isSafeAttachmentUrl(val);
+    if (!check.valid) {
+      ctx.addIssue({ code: 'custom', message: check.reason || 'Unsafe attachment URL' });
+    }
+  });
+
+const safeFileNameSchema = z
+  .string()
+  .trim()
+  .min(1, 'File name is required')
+  .max(255)
+  .superRefine((val, ctx) => {
+    const check = isSafeFileName(val);
+    if (!check.valid) {
+      ctx.addIssue({ code: 'custom', message: check.reason || 'Unsafe file name' });
+    }
+  });
+
+export const projectAttachmentSchema = z.union([
+  safeAttachmentUrlSchema,
+  z
+    .object({
+      name: safeFileNameSchema.optional(),
+      file_name: safeFileNameSchema.optional(),
+      url: safeAttachmentUrlSchema.optional(),
+      file_url: safeAttachmentUrlSchema.optional(),
+      type: z.string().trim().max(128).optional(),
+      file_type: z.string().trim().max(128).optional(),
+      size: z.number().nonnegative().max(MAX_UPLOAD_FILE_SIZE_BYTES, 'File size exceeds 25 MB limit').optional(),
+      file_size: z.number().nonnegative().max(MAX_UPLOAD_FILE_SIZE_BYTES, 'File size exceeds 25 MB limit').optional(),
+      sha256: sha256Schema.optional(),
+    })
+    .refine((obj) => Boolean(obj.url || obj.file_url), {
+      message: 'Attachment object must include a valid url or file_url',
+      path: ['url'],
+    }),
+]);
+
+export const presignedUploadSchema = z
+  .object({
+    file_name: safeFileNameSchema,
+    file_type: z.string().trim().min(1, 'file_type is required').max(128),
+    file_size: z
+      .number()
+      .int('file_size must be an integer number of bytes')
+      .positive('file_size must be greater than 0')
+      .max(MAX_UPLOAD_FILE_SIZE_BYTES, 'File size exceeds 25 MB limit'),
+    sha256: sha256Schema,
+  })
+  .superRefine((data, ctx) => {
+    const mime = data.file_type.toLowerCase();
+    if (!ALLOWED_UPLOAD_MIME_TYPES.has(mime)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['file_type'],
+        message: `Unsupported file MIME type '${data.file_type}'`,
+      });
+    }
+    const ext = extractLowerExtension(data.file_name);
+    if (!ext || !ALLOWED_UPLOAD_EXTENSIONS.has(ext)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['file_name'],
+        message: `Unsupported file extension '${ext || '(none)'}'`,
+      });
+    }
+  });
+
+export type PresignedUploadInput = z.infer<typeof presignedUploadSchema>;
+
+/**
  * Normalizes a Stellar account address to its canonical uppercase form (#342).
  * Returns null when the value is not a valid Ed25519 `G...` public key.
  */
@@ -102,7 +461,7 @@ export const projectSchema = z.object({
   budget: z.number().positive('Budget must be greater than 0'),
   deadline: z.string().optional(),
   visibility: z.string().optional(),
-  attachments: z.array(z.any()).optional(),
+  attachments: z.array(projectAttachmentSchema).optional(),
   /**
    * Ignored as a source of truth: the client is always the authenticated wallet (#342).
    * If supplied it must match the session address, otherwise the request is rejected with 403.
@@ -179,7 +538,7 @@ export const updateMilestoneStatusSchema = z.object({
   ]),
   actor_address: z.string().optional(),
   deliverable_hash: z.string().optional(),
-  deliverable_url: z.string().optional(),
+  deliverable_url: safeAttachmentUrlSchema.optional().or(z.literal('')),
   deliverable_notes: z.string().optional(),
   revision_note: z.string().optional(),
 });
@@ -192,10 +551,11 @@ export const requestRevisionSchema = z.object({
   revision_attachments: z
     .array(
       z.object({
-        name: z.string().min(1),
-        size: z.number().nonnegative().optional(),
+        name: safeFileNameSchema,
+        size: z.number().nonnegative().max(MAX_UPLOAD_FILE_SIZE_BYTES, 'File size exceeds 25 MB limit').optional(),
         type: z.string().optional(),
-        url: z.string().min(1),
+        url: safeAttachmentUrlSchema,
+        sha256: sha256Schema.optional(),
       })
     )
     .max(3)
@@ -265,15 +625,11 @@ export const createDisputeSchema = z.object({
 });
 
 export const disputeEvidenceSchema = z.object({
-  file_name: z.string().trim().min(1, 'file_name is required').max(255),
-  // Only link schemes that are safe to render; rejects javascript:, data:, etc.
-  file_url: z
-    .string()
-    .trim()
-    .max(2048)
-    .regex(/^(https?|ipfs):\/\/\S+$/i, 'file_url must be an http(s):// or ipfs:// URL'),
+  file_name: safeFileNameSchema,
+  // Only link schemes that are safe to render; rejects javascript:, data:, file:, executables, etc.
+  file_url: safeAttachmentUrlSchema,
   file_type: z.string().trim().max(100).optional(),
-  file_size: z.number().int().nonnegative().optional(),
+  file_size: z.number().int().nonnegative().max(MAX_UPLOAD_FILE_SIZE_BYTES, 'File size exceeds 25 MB limit').optional(),
   content_hash: z.string().trim().max(128).optional(),
   description: z.string().trim().max(2000).optional(),
 });
