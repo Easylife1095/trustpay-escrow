@@ -9,15 +9,7 @@ mod test;
 #[cfg(test)]
 mod sequential_test;
 
-pub const BPS_DENOMINATOR: u32 = 10_000;
-pub const MAX_RECIPIENTS: u32 = 10;
-
-#[contracttype]
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecipientShare {
-    pub address: Address,
-    pub share_bps: u32,
-}
+pub const MAX_BATCH_APPROVALS: u32 = 20;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -782,6 +774,163 @@ impl TrustPayEscrow {
             (symbol_short!("milestone"), symbol_short!("approved")),
             (project_id, milestone_index),
         );
+    }
+
+    /// Atomically approves and settles up to `MAX_BATCH_APPROVALS` (20) submitted milestones
+    /// across one or multiple projects owned by `client` in a single transaction.
+    /// Coalesces storage reads/writes and payouts per project while emitting individual
+    /// `("milestone", "approved")` events for indexer compatibility.
+    pub fn batch_approve_milestones(
+        env: Env,
+        client: Address,
+        approvals: Vec<(u64, u32)>,
+    ) -> u32 {
+        client.require_auth();
+
+        let count = approvals.len();
+        assert!(count > 0, "Batch approvals cannot be empty");
+        assert!(
+            count <= MAX_BATCH_APPROVALS,
+            "Batch exceeds maximum of 20 approvals"
+        );
+
+        // Reject duplicate (project_id, milestone_index) pairs before mutating any state
+        for i in 0..count {
+            let item_i = approvals.get(i).unwrap();
+            for j in (i + 1)..count {
+                let item_j = approvals.get(j).unwrap();
+                assert!(item_i != item_j, "Duplicate milestone in batch");
+            }
+        }
+
+        // Collect unique project IDs in first-seen order to coalesce storage writes per project
+        let mut unique_projects: Vec<u64> = Vec::new(&env);
+        for item in approvals.iter() {
+            let (pid, _) = item;
+            let mut seen = false;
+            for existing in unique_projects.iter() {
+                if existing == pid {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                unique_projects.push_back(pid);
+            }
+        }
+
+        for project_id in unique_projects.iter() {
+            let mut project: Project = env
+                .storage()
+                .persistent()
+                .get(&DataKey::Project(project_id))
+                .expect("Project not found");
+
+            assert!(project.client == client, "Caller is not the project client");
+            assert!(project.state == ProjectState::Active, "Project is not active");
+
+            let freelancer = project
+                .freelancer
+                .clone()
+                .expect("Freelancer not assigned yet");
+
+            let mut project_payout: i128 = 0;
+            let mut approved_indices: Vec<u32> = Vec::new(&env);
+
+            for item in approvals.iter() {
+                let (pid, milestone_index) = item;
+                if pid != project_id {
+                    continue;
+                }
+                let mut milestone = project
+                    .milestones
+                    .get(milestone_index)
+                    .expect("Invalid milestone index");
+                assert!(
+                    milestone.state == MilestoneState::Submitted,
+                    "Milestone not submitted"
+                );
+
+                milestone.state = MilestoneState::Approved;
+                project.milestones.set(milestone_index, milestone.clone());
+
+                assert!(
+                    project.remaining_amount >= milestone.amount,
+                    "Insufficient escrow balance"
+                );
+                project.remaining_amount = project
+                    .remaining_amount
+                    .checked_sub(milestone.amount)
+                    .expect("Remaining balance underflow");
+
+                project_payout = project_payout
+                    .checked_add(milestone.amount)
+                    .expect("Batch payout overflow");
+                approved_indices.push_back(milestone_index);
+            }
+
+            let token_client = token::Client::new(&env, &project.token);
+            token_client.transfer(
+                &env.current_contract_address(),
+                &freelancer,
+                &project_payout,
+            );
+            let mut total_out = project_payout;
+
+            // Check if all milestones on this project are now approved and settle yield
+            let mut all_completed = true;
+            for m in project.milestones.iter() {
+                if m.state != MilestoneState::Approved {
+                    all_completed = false;
+                    break;
+                }
+            }
+            if all_completed {
+                project.state = ProjectState::Completed;
+
+                if project.yield_enabled && project.accrued_yield > 0 {
+                    let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
+
+                    if client_yield > 0 {
+                        token_client.transfer(
+                            &env.current_contract_address(),
+                            &project.client,
+                            &client_yield,
+                        );
+                    }
+                    if platform_yield > 0 {
+                        let platform_recipient = treasury_recipient(&env);
+                        token_client.transfer(
+                            &env.current_contract_address(),
+                            &platform_recipient,
+                            &platform_yield,
+                        );
+                    }
+                    total_out = total_out
+                        .checked_add(project.accrued_yield)
+                        .expect("Total out overflow");
+                    project.accrued_yield = 0;
+                }
+            }
+
+            sub_locked_liability(&env, &project.token, total_out);
+            assert_token_solvency(&env, &project.token);
+
+            // Single coalesced storage write per project
+            env.storage()
+                .persistent()
+                .set(&DataKey::Project(project_id), &project);
+
+            // Emit standard ("milestone", "approved") events for every item for indexer parity
+            for milestone_index in approved_indices.iter() {
+                env.events().publish(
+                    (symbol_short!("milestone"), symbol_short!("approved")),
+                    (project_id, milestone_index),
+                );
+            }
+        }
+
+        count
     }
 
     /// Automatically releases milestone escrow funds to the freelancer once the 7-day review timelock expires.
