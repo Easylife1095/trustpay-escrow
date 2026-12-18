@@ -79,6 +79,8 @@ pub enum DataKey {
     ApprovedArbiters,
     DisputeProposal(u64),
     LockedLiability(Address),
+    ClaimablePayout(Address, Address),
+    TotalClaimable(Address),
 }
 
 #[contract]
@@ -480,18 +482,17 @@ impl TrustPayEscrow {
             .expect("Remaining balance underflow");
         project.state = ProjectState::Completed;
 
-        let token_client = token::Client::new(&env, &project.token);
-        token_client.transfer(&env.current_contract_address(), &project.client, &pending_refund);
+        push_or_escrow_payout(&env, &project.token, &project.client, pending_refund);
 
         let mut total_out = pending_refund;
         if project.yield_enabled && project.accrued_yield > 0 {
             let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
             if client_yield > 0 {
-                token_client.transfer(&env.current_contract_address(), &project.client, &client_yield);
+                push_or_escrow_payout(&env, &project.token, &project.client, client_yield);
             }
             if platform_yield > 0 {
                 let platform_recipient = treasury_recipient(&env);
-                token_client.transfer(&env.current_contract_address(), &platform_recipient, &platform_yield);
+                push_or_escrow_payout(&env, &project.token, &platform_recipient, platform_yield);
             }
             total_out = total_out
                 .checked_add(project.accrued_yield)
@@ -594,6 +595,49 @@ impl TrustPayEscrow {
 
     pub fn get_locked_liability(env: Env, token: Address) -> i128 {
         get_locked_liability(&env, &token)
+    }
+
+    pub fn get_claimable_payout(env: Env, recipient: Address, token: Address) -> i128 {
+        get_claimable_payout(&env, &recipient, &token)
+    }
+
+    pub fn get_total_claimable(env: Env, token: Address) -> i128 {
+        get_total_claimable(&env, &token)
+    }
+
+    /// Withdraws an escrowed pull-fallback payout credited when a direct push transfer failed
+    /// (e.g. due to a frozen account, revoked authorization, or missing trustline on a regulated SAC).
+    /// Requires `recipient.require_auth()`. Optionally routes funds to `alternate_destination`.
+    pub fn claim_pending_payout(
+        env: Env,
+        recipient: Address,
+        token: Address,
+        alternate_destination: Option<Address>,
+    ) -> i128 {
+        recipient.require_auth();
+
+        let amount = get_claimable_payout(&env, &recipient, &token);
+        assert!(amount > 0, "No claimable payout found");
+
+        let destination = alternate_destination.unwrap_or_else(|| recipient.clone());
+
+        // Checks-effects-interactions: clear storage liabilities before external token transfer
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ClaimablePayout(recipient.clone(), token.clone()));
+        sub_total_claimable(&env, &token, amount);
+
+        let token_client = token::Client::new(&env, &token);
+        token_client.transfer(&env.current_contract_address(), &destination, &amount);
+
+        assert_token_solvency(&env, &token);
+
+        env.events().publish(
+            (symbol_short!("payout"), symbol_short!("claimed")),
+            (recipient, destination, token, amount),
+        );
+
+        amount
     }
 
     pub fn accrue_yield(env: Env, caller: Address, project_id: u64, yield_amount: i128) {
@@ -731,9 +775,9 @@ impl TrustPayEscrow {
         assert!(project.remaining_amount >= milestone.amount, "Insufficient escrow balance");
         project.remaining_amount = project.remaining_amount.checked_sub(milestone.amount).expect("Remaining balance underflow");
 
-        // Release milestone funds to freelancer (or distribute across collaborative squad)
-        let token_client = token::Client::new(&env, &project.token);
-        distribute_freelancer_payout(&env, project_id, &project, &token_client, milestone.amount);
+        // Release milestone funds to freelancer (pull-fallback if transfer fails)
+        let freelancer = project.freelancer.as_ref().expect("Freelancer not assigned yet");
+        push_or_escrow_payout(&env, &project.token, freelancer, milestone.amount);
         let mut total_out = milestone.amount;
         
         // Check if all completed
@@ -747,16 +791,16 @@ impl TrustPayEscrow {
         if all_completed {
             project.state = ProjectState::Completed;
 
-            // Distribute accrued yield if yield is enabled
+            // Distribute accrued yield if yield is enabled (pull-fallback on regulated asset freeze)
             if project.yield_enabled && project.accrued_yield > 0 {
                 let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
 
                 if client_yield > 0 {
-                    token_client.transfer(&env.current_contract_address(), &project.client, &client_yield);
+                    push_or_escrow_payout(&env, &project.token, &project.client, client_yield);
                 }
                 if platform_yield > 0 {
                     let platform_recipient = treasury_recipient(&env);
-                    token_client.transfer(&env.current_contract_address(), &platform_recipient, &platform_yield);
+                    push_or_escrow_payout(&env, &project.token, &platform_recipient, platform_yield);
                 }
                 total_out = total_out
                     .checked_add(project.accrued_yield)
@@ -965,9 +1009,9 @@ impl TrustPayEscrow {
         assert!(project.remaining_amount >= milestone.amount, "Insufficient escrow balance");
         project.remaining_amount = project.remaining_amount.checked_sub(milestone.amount).expect("Remaining balance underflow");
 
-        // Release milestone funds directly to freelancer (or distribute across collaborative squad)
-        let token_client = token::Client::new(&env, &project.token);
-        distribute_freelancer_payout(&env, project_id, &project, &token_client, milestone.amount);
+        // Release milestone funds to freelancer (pull-fallback if transfer fails)
+        let freelancer = project.freelancer.as_ref().expect("Freelancer not assigned yet");
+        push_or_escrow_payout(&env, &project.token, freelancer, milestone.amount);
         let mut total_out = milestone.amount;
 
         // Check if all milestones completed and handle final project settlement & yield
@@ -985,11 +1029,11 @@ impl TrustPayEscrow {
                 let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
 
                 if client_yield > 0 {
-                    token_client.transfer(&env.current_contract_address(), &project.client, &client_yield);
+                    push_or_escrow_payout(&env, &project.token, &project.client, client_yield);
                 }
                 if platform_yield > 0 {
                     let platform_recipient = treasury_recipient(&env);
-                    token_client.transfer(&env.current_contract_address(), &platform_recipient, &platform_yield);
+                    push_or_escrow_payout(&env, &project.token, &platform_recipient, platform_yield);
                 }
                 total_out = total_out
                     .checked_add(project.accrued_yield)
@@ -1245,13 +1289,12 @@ fn execute_dispute_settlement(
 
     project.remaining_amount = project.remaining_amount.checked_sub(total_resolution).expect("Underflow");
 
-    let token_client = token::Client::new(env, &project.token);
-    
     if client_amount > 0 {
-        token_client.transfer(&env.current_contract_address(), &project.client, &client_amount);
+        push_or_escrow_payout(env, &project.token, &project.client, client_amount);
     }
     if freelancer_amount > 0 {
-        distribute_freelancer_payout(env, project_id, &project, &token_client, freelancer_amount);
+        let freelancer = project.freelancer.as_ref().expect("Freelancer not assigned yet");
+        push_or_escrow_payout(env, &project.token, freelancer, freelancer_amount);
     }
 
     let mut total_out = total_resolution;
@@ -1260,11 +1303,11 @@ fn execute_dispute_settlement(
         let (client_yield, platform_yield) = split_70_30(project.accrued_yield);
 
         if client_yield > 0 {
-            token_client.transfer(&env.current_contract_address(), &project.client, &client_yield);
+            push_or_escrow_payout(env, &project.token, &project.client, client_yield);
         }
         if platform_yield > 0 {
             let platform_recipient = treasury_recipient(env);
-            token_client.transfer(&env.current_contract_address(), &platform_recipient, &platform_yield);
+            push_or_escrow_payout(env, &project.token, &platform_recipient, platform_yield);
         }
         total_out = total_out
             .checked_add(project.accrued_yield)
@@ -1422,10 +1465,80 @@ fn sub_locked_liability(env: &Env, token: &Address, amount: i128) {
         .set(&DataKey::LockedLiability(token.clone()), &updated);
 }
 
+fn get_claimable_payout(env: &Env, recipient: &Address, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::ClaimablePayout(recipient.clone(), token.clone()))
+        .unwrap_or(0)
+}
+
+fn get_total_claimable(env: &Env, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TotalClaimable(token.clone()))
+        .unwrap_or(0)
+}
+
+fn add_total_claimable(env: &Env, token: &Address, amount: i128) {
+    assert!(amount >= 0, "Claimable addition cannot be negative");
+    let current = get_total_claimable(env, token);
+    let updated = current
+        .checked_add(amount)
+        .expect("Total claimable overflow");
+    env.storage()
+        .persistent()
+        .set(&DataKey::TotalClaimable(token.clone()), &updated);
+}
+
+fn sub_total_claimable(env: &Env, token: &Address, amount: i128) {
+    assert!(amount >= 0, "Claimable subtraction cannot be negative");
+    let current = get_total_claimable(env, token);
+    let updated = current
+        .checked_sub(amount)
+        .expect("Total claimable underflow");
+    env.storage()
+        .persistent()
+        .set(&DataKey::TotalClaimable(token.clone()), &updated);
+}
+
+fn credit_claimable_payout(env: &Env, recipient: &Address, token: &Address, amount: i128) {
+    assert!(amount > 0, "Claimable payout must be positive");
+    let key = DataKey::ClaimablePayout(recipient.clone(), token.clone());
+    let current: i128 = env.storage().persistent().get(&key).unwrap_or(0);
+    let updated = current
+        .checked_add(amount)
+        .expect("Claimable payout overflow");
+    env.storage().persistent().set(&key, &updated);
+    add_total_claimable(env, token, amount);
+}
+
+/// Attempts a direct push transfer via `try_transfer`. If the transfer fails (e.g. frozen account,
+/// revoked SAC authorization, or missing trustline), isolates the amount in `DataKey::ClaimablePayout`
+/// and emits `("payout", "escrowed")` so counterparty settlements are never blocked.
+fn push_or_escrow_payout(env: &Env, token: &Address, recipient: &Address, amount: i128) -> bool {
+    if amount <= 0 {
+        return true;
+    }
+    let token_client = token::Client::new(env, token);
+    let transfer_res = token_client.try_transfer(&env.current_contract_address(), recipient, &amount);
+    if matches!(transfer_res, Ok(Ok(()))) {
+        true
+    } else {
+        credit_claimable_payout(env, recipient, token, amount);
+        env.events().publish(
+            (symbol_short!("payout"), symbol_short!("escrowed")),
+            (recipient.clone(), token.clone(), amount),
+        );
+        false
+    }
+}
+
 fn assert_token_solvency(env: &Env, token: &Address) {
     let token_client = token::Client::new(env, token);
     let contract_balance = token_client.balance(&env.current_contract_address());
-    let total_liability = get_locked_liability(env, token);
+    let total_liability = get_locked_liability(env, token)
+        .checked_add(get_total_claimable(env, token))
+        .expect("Total liability overflow");
     assert!(
         contract_balance >= total_liability,
         "Contract token balance below total locked liability"
