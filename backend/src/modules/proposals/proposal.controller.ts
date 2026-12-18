@@ -12,6 +12,7 @@ import {
 import { buildProjectLink, createNotification } from '../notifications/notification.service.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
 import { auditDenied, sameAddress } from '../../shared/utils/projectAccess.js';
+import { normalizeStellarAddress } from '../../shared/utils/validators.js';
 
 export const createProposal = async (req: Request, res: Response): Promise<any> => {
   try {
@@ -120,9 +121,13 @@ export const getProposalsByProject = async (req: Request, res: Response): Promis
 
 export const getProposalsByFreelancer = async (req: Request, res: Response): Promise<any> => {
   try {
-    const { address } = req.params;
-    if (!address) {
+    const rawAddress = req.params.address;
+    if (!rawAddress) {
       return res.status(400).json({ error: 'Freelancer address parameter is required' });
+    }
+    const address = normalizeStellarAddress(rawAddress);
+    if (!address) {
+      return res.status(400).json({ error: 'Invalid Stellar G... freelancer address' });
     }
 
     const { data: proposals, error } = await supabase

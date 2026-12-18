@@ -18,7 +18,6 @@ import {
   ProjectParticipantsInfo,
   ProjectRole,
 } from '../../shared/utils/projectAccess.js';
-import { verifyOnChainMilestoneState } from '../../services/sorobanVerifier.service.js';
 
 export type MilestoneStatus = 'pending' | 'submitted' | 'in_revision' | 'approved' | 'disputed';
 
@@ -52,7 +51,7 @@ async function loadMilestoneContext(milestoneId: string, actor: string): Promise
 
   if (error || !milestone) return null;
 
-  const participants = await getProjectParticipants(milestone.project_id, ['contract_id', 'project_id_onchain']);
+  const participants = await getProjectParticipants(milestone.project_id);
   if (!participants) return null;
 
   return { milestone, participants, roles: getProjectRoles(actor, participants) };
@@ -356,8 +355,7 @@ export const updateMilestoneStatus = async (req: AuthenticatedRequest, res: Resp
             type: 'milestone_submitted',
             title: 'Milestone Submitted for Review',
             message: `Milestone '${updated.title}' for project '${projectTitle}' was submitted for review. Deliverable hash: ${deliverable_hash || 'Recorded'}.`,
-            link: `/projects?id=${updated.project_id}`,
-            interval: '7d',
+            link: buildProjectLink(updated.project_id),
           });
         } else if (status === 'in_revision' && freelancerAddress) {
           await createNotification({

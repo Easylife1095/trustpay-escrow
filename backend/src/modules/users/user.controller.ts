@@ -6,14 +6,20 @@ import { redisCache } from '../../config/redis.js';
 import { UserConnectRequest } from '../../shared/types/index.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
 import { logger } from '../../shared/utils/logger.js';
+import { normalizeStellarAddress } from '../../shared/utils/validators.js';
 
 export const connectWallet = async (req: UserConnectRequest, res: Response) => {
   try {
-    const { stellar_address } = req.body;
+    const rawAddress = req.body.stellar_address;
 
-    if (!stellar_address) {
+    if (!rawAddress) {
       logger.warn('Connection attempt failed: Missing stellar_address');
       return res.status(400).json({ error: 'Stellar address is required' });
+    }
+
+    const stellar_address = normalizeStellarAddress(rawAddress);
+    if (!stellar_address) {
+      return res.status(400).json({ error: 'Invalid Stellar G... public key' });
     }
 
     // Cryptographic Session Verification
@@ -31,7 +37,7 @@ export const connectWallet = async (req: UserConnectRequest, res: Response) => {
 
     try {
       const decoded = jwt.verify(token, env.jwtSecret) as any;
-      const tokenAddress = decoded.sub || decoded.stellar_address;
+      const tokenAddress = normalizeStellarAddress(decoded.sub || decoded.stellar_address);
       if (tokenAddress !== stellar_address) {
         return res.status(403).json({
           error: 'Security alert: Connected address does not match signed cryptographic session.',

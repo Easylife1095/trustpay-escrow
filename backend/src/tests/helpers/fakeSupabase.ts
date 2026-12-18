@@ -62,50 +62,6 @@ class FakeQuery implements PromiseLike<{ data: any; error: any; count?: number }
     this.filters.push((r) => (val === null ? r[col] === null || r[col] === undefined : r[col] === val));
     return this;
   }
-  not(col: string, op: string, val: any) {
-    if (op === 'is' && val === null) {
-      this.filters.push((r) => r[col] !== null && r[col] !== undefined);
-    } else if (op === 'eq') {
-      this.filters.push((r) => r[col] !== val);
-    }
-    return this;
-  }
-  lt(col: string, val: any) {
-    this.filters.push((r) => r[col] !== null && r[col] !== undefined && r[col] < val);
-    return this;
-  }
-  lte(col: string, val: any) {
-    this.filters.push((r) => r[col] !== null && r[col] !== undefined && r[col] <= val);
-    return this;
-  }
-  /** Supports `col.eq.val`, `col.neq.val`, and `col.is.null` clauses separated by commas. */
-  or(expr: string) {
-    const clauses = expr.split(',').map((raw) => raw.trim());
-    this.filters.push((r) =>
-      clauses.some((clause) => {
-        const eqIdx = clause.indexOf('.eq.');
-        if (eqIdx !== -1) {
-          const col = clause.slice(0, eqIdx);
-          const val = clause.slice(eqIdx + 4);
-          return String(r[col]) === val;
-        }
-        const neqIdx = clause.indexOf('.neq.');
-        if (neqIdx !== -1) {
-          const col = clause.slice(0, neqIdx);
-          const val = clause.slice(neqIdx + 5);
-          return String(r[col]) !== val;
-        }
-        const isIdx = clause.indexOf('.is.');
-        if (isIdx !== -1) {
-          const col = clause.slice(0, isIdx);
-          const val = clause.slice(isIdx + 4);
-          return val === 'null' ? r[col] === null || r[col] === undefined : String(r[col]) === val;
-        }
-        return false;
-      })
-    );
-    return this;
-  }
   order() {
     return this;
   }

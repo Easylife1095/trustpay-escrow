@@ -1,21 +1,6 @@
 import { randomUUID } from 'crypto';
 import { logger } from '../../shared/utils/logger.js';
-import {
-  createNotification,
-  getUserNotificationPreferences,
-  NotificationInterval,
-} from '../notifications/notification.service.js';
-
-const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
-
-interface ReminderWindow {
-  interval: NotificationInterval;
-  /** Monotonic marker persisted in `milestones.last_reminder_day` to prevent duplicate delivery. */
-  marker: number;
-  /** Window fires when hoursRemaining <= maxHoursRemaining (and > 0). */
-  maxHoursRemaining: number;
-  buildCopy: (milestoneTitle: string, projectTitle: string) => { title: string; message: string };
-}
+import { buildProjectLink, createNotification } from '../notifications/notification.service.js';
 
 /** Ordered from most urgent to earliest so the most urgent eligible enabled window wins. */
 export const TIMELOCK_REMINDER_WINDOWS: ReminderWindow[] = [
@@ -127,8 +112,7 @@ async function enrichMilestonesWithProjects(milestones: any[]): Promise<any[]> {
           type: 'milestone_submitted',
           title,
           message,
-          link: `/projects?id=${milestone.project_id}`,
-          interval: selectedWindow.interval,
+          link: buildProjectLink(milestone.project_id),
         });
 
         await supabase

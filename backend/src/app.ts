@@ -19,12 +19,19 @@ import messageRouter from './modules/messages/message.router.js';
 import disputesRouter from './modules/disputes/dispute.routes.js';
 import blendRouter from './modules/blend/blend.routes.js';
 import { redisCache } from './config/redis.js';
+import { env } from './config/env.js';
 
 export const app = express();
 app.set('trust proxy', 1);
 
-const corsOptions = {
-  origin: ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:3001', 'http://127.0.0.1:3001'],
+const corsOptions: cors.CorsOptions = {
+  origin: (origin, callback) => {
+    if (!origin || env.corsOrigins.includes(origin)) {
+      callback(null, true);
+    } else {
+      callback(null, false);
+    }
+  },
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Request-Id'],
   credentials: true,
@@ -52,8 +59,8 @@ const authLimiter = rateLimit({
 });
 
 app.use(limiter);
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use(express.json({ limit: env.maxJsonBodySize }));
+app.use(express.urlencoded({ limit: env.maxJsonBodySize, extended: true }));
 
 // Feature Domain Module Routes
 app.use('/api/analytics', analyticsRouter);
@@ -67,13 +74,68 @@ app.use('/api/disputes', disputesRouter);
 app.use('/api/blend', blendRouter);
 app.use('/api', messageRouter);
 
-// Health Check Endpoint
-app.get('/health', (req, res) => {
+// Health Check Endpoint (fast liveness)
+app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
     architecture: 'Modular Domain Architecture',
+    uptime: process.uptime(),
+    memory: process.memoryUsage(),
     cache: redisCache.isReady() ? 'connected' : 'bypassed',
-    message: 'TrustPay Escrow API is running securely'
+    realtime: realtimeService.getStats(),
+    indexer: defaultIndexer.getStats(),
+    message: 'TrustPay Escrow API is running securely',
+  });
+});
+
+async function withTimeout<T>(promise: Promise<T>, ms = 1500): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error('Probe timed out')), ms),
+    ),
+  ]);
+}
+
+// Deep Readiness Probe
+app.get('/health/ready', async (_req, res) => {
+  const checks: Record<string, { status: 'up' | 'down' | 'skipped'; latencyMs?: number }> = {};
+
+  const dbStart = Date.now();
+  try {
+    await withTimeout(prisma.$queryRaw`SELECT 1`, 1500);
+    checks.database = { status: 'up', latencyMs: Date.now() - dbStart };
+  } catch {
+    checks.database = { status: 'down', latencyMs: Date.now() - dbStart };
+  }
+
+  if (env.redisEnabled) {
+    checks.redis = { status: redisCache.isReady() ? 'up' : 'down' };
+  } else {
+    checks.redis = { status: 'skipped' };
+  }
+
+  const rpcStart = Date.now();
+  try {
+    const rpcRes = await fetch(env.sorobanRpcUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getHealth' }),
+      signal: AbortSignal.timeout(1500),
+    });
+    checks.sorobanRpc = {
+      status: rpcRes.ok ? 'up' : 'down',
+      latencyMs: Date.now() - rpcStart,
+    };
+  } catch {
+    checks.sorobanRpc = { status: 'down', latencyMs: Date.now() - rpcStart };
+  }
+
+  const healthy = checks.database.status === 'up';
+  res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'ready' : 'degraded',
+    checks,
+    indexer: defaultIndexer.getStats(),
   });
 });
 
@@ -86,6 +148,13 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
     statusCode,
     stack: err.stack,
   });
+
+  if (err.type === 'entity.too.large' || statusCode === 413) {
+    return res.status(413).json({
+      error: 'Payload too large',
+      ...(requestId ? { requestId } : {}),
+    });
+  }
 
   if (statusCode < 500) {
     return res.status(statusCode).json({

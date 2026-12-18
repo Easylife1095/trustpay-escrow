@@ -160,6 +160,11 @@ fn test_yield_interest_split_on_milestone_approval() {
     let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
     let token_client = token::Client::new(&env, &token_contract);
 
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
+    escrow_client.set_treasury(&platform_addr);
+
     // Deposit 1000 tokens
     token_admin_client.mint(&client_addr, &1000);
 
@@ -175,14 +180,14 @@ fn test_yield_interest_split_on_milestone_approval() {
         &true,
     );
 
-    // Simulate interest earned from Blend (100 tokens of yield minted to contract)
-    token_admin_client.mint(&contract_id, &100);
-    escrow_client.accrue_yield(&arbiter_addr, &p_id, &100);
+    // Simulate interest earned from Blend (100 tokens of yield transferred by oracle)
+    token_admin_client.mint(&oracle_addr, &100);
+    escrow_client.accrue_yield(&oracle_addr, &p_id, &100);
 
     // Submit and approve milestone
     let deliverable = String::from_str(&env, "ipfs://QmYieldMilestoneCID");
     escrow_client.submit_milestone(&p_id, &0, &deliverable);
-    escrow_client.approve_milestone(&p_id, &0, &Some(platform_addr.clone()));
+    escrow_client.approve_milestone(&p_id, &0, &None);
 
     // Freelancer receives exact milestone amount (1000 tokens) - 0% yield share
     assert_eq!(token_client.balance(&freelancer_addr), 1000);
@@ -212,6 +217,11 @@ fn test_yield_dispute_resolution_with_reserve() {
     let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
     let token_client = token::Client::new(&env, &token_contract);
 
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
+    escrow_client.set_treasury(&platform_addr);
+
     token_admin_client.mint(&client_addr, &1000);
 
     let mut amounts = Vec::new(&env);
@@ -229,12 +239,12 @@ fn test_yield_dispute_resolution_with_reserve() {
     // Raise dispute
     escrow_client.raise_dispute(&client_addr, &p_id);
 
-    // Accrue yield (50 tokens yield)
-    token_admin_client.mint(&contract_id, &50);
-    escrow_client.accrue_yield(&arbiter_addr, &p_id, &50);
+    // Accrue yield (50 tokens yield transferred by oracle)
+    token_admin_client.mint(&oracle_addr, &50);
+    escrow_client.accrue_yield(&oracle_addr, &p_id, &50);
 
     // Resolve dispute: 400 to client, 600 to freelancer
-    escrow_client.resolve_dispute(&p_id, &400, &600, &Some(platform_addr.clone()));
+    escrow_client.resolve_dispute(&p_id, &400, &600, &None);
 
     // Freelancer gets 600
     assert_eq!(token_client.balance(&freelancer_addr), 600);
@@ -534,8 +544,8 @@ fn test_accrue_yield_authorized_oracle_succeeds() {
         &true,
     );
 
-    // Mint yield to contract and call accrue_yield as authorized oracle
-    token_admin_client.mint(&contract_id, &75);
+    // Mint yield to oracle and call accrue_yield as authorized oracle
+    token_admin_client.mint(&oracle, &75);
     escrow_client.accrue_yield(&oracle, &p_id, &75);
 
     let proj = escrow_client.get_project(&p_id);
@@ -1381,157 +1391,632 @@ fn test_dispute_timeout_before_14_days_fails() {
     escrow_client.resolve_dispute_timeout(&p_id, &true, &None);
 }
 
-
 #[test]
-fn test_global_approved_arbiters_cannot_override_project_panel() {
+#[should_panic(expected = "Caller not authorized oracle or admin")]
+fn test_arbiter_cannot_accrue_yield() {
     let env = Env::default();
     env.mock_all_auths();
 
     let contract_id = env.register_contract(None, TrustPayEscrow);
     let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
 
-    let admin = Address::generate(&env);
-    escrow_client.initialize(&admin, &None);
-
-    let g1 = Address::generate(&env);
-    let g2 = Address::generate(&env);
-    let mut global = Vec::new(&env);
-    global.push_back(g1.clone());
-    global.push_back(g2.clone());
-    escrow_client.set_approved_arbiters(&global);
-
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
     let client_addr = Address::generate(&env);
     let freelancer_addr = Address::generate(&env);
-    let a1 = Address::generate(&env);
-    let a2 = Address::generate(&env);
-    let a3 = Address::generate(&env);
-
+    let arbiter_addr = Address::generate(&env);
     let token_admin = Address::generate(&env);
     let token_contract = env.register_stellar_asset_contract(token_admin);
-    token::StellarAssetClient::new(&env, &token_contract).mint(&client_addr, &1000);
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr));
+    token_admin_client.mint(&client_addr, &1000);
 
     let mut amounts = Vec::new(&env);
     amounts.push_back(1000);
-    let mut panel = Vec::new(&env);
-    panel.push_back(a1.clone());
-    panel.push_back(a2.clone());
-    panel.push_back(a3.clone());
 
-    let p_id = escrow_client.create_project_multisig(
+    let p_id = escrow_client.create_project(
         &client_addr,
         &Some(freelancer_addr),
-        &panel,
+        &arbiter_addr,
         &token_contract,
         &amounts,
-        &false,
+        &true,
     );
 
-    assert!(!escrow_client.is_authorized_arbiter(&p_id, &g1));
-    assert!(!escrow_client.is_authorized_arbiter(&p_id, &g2));
-
-    escrow_client.raise_dispute(&client_addr, &p_id);
-
-    // Panel members still resolve normally.
-    escrow_client.resolve_dispute_multisig(&p_id, &a1, &a2, &400, &600, &None);
-    assert_eq!(escrow_client.get_project(&p_id).state, ProjectState::Completed);
+    // Project arbiter must NOT be authorized to accrue yield (#392)
+    escrow_client.accrue_yield(&arbiter_addr, &p_id, &100);
 }
 
 #[test]
-#[should_panic(expected = "Arbiter 1 is not authorized")]
-fn test_global_arbiters_rejected_for_project_panel() {
+fn test_auto_release_routes_platform_yield_to_treasury_only() {
     let env = Env::default();
     env.mock_all_auths();
 
     let contract_id = env.register_contract(None, TrustPayEscrow);
     let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
 
-    let admin = Address::generate(&env);
-    escrow_client.initialize(&admin, &None);
-
-    let g1 = Address::generate(&env);
-    let g2 = Address::generate(&env);
-    let mut global = Vec::new(&env);
-    global.push_back(g1.clone());
-    global.push_back(g2.clone());
-    escrow_client.set_approved_arbiters(&global);
-
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
+    let treasury_addr = Address::generate(&env);
+    let attacker_addr = Address::generate(&env);
     let client_addr = Address::generate(&env);
     let freelancer_addr = Address::generate(&env);
-    let a1 = Address::generate(&env);
-    let a2 = Address::generate(&env);
-    let a3 = Address::generate(&env);
-
+    let arbiter_addr = Address::generate(&env);
     let token_admin = Address::generate(&env);
     let token_contract = env.register_stellar_asset_contract(token_admin);
-    token::StellarAssetClient::new(&env, &token_contract).mint(&client_addr, &1000);
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
 
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
+    escrow_client.set_treasury(&treasury_addr);
+    assert_eq!(escrow_client.get_treasury(), Some(treasury_addr.clone()));
+
+    token_admin_client.mint(&client_addr, &1000);
     let mut amounts = Vec::new(&env);
     amounts.push_back(1000);
-    let mut panel = Vec::new(&env);
-    panel.push_back(a1);
-    panel.push_back(a2);
-    panel.push_back(a3);
 
-    let p_id = escrow_client.create_project_multisig(
+    let p_id = escrow_client.create_project(
         &client_addr,
-        &Some(freelancer_addr),
-        &panel,
+        &Some(freelancer_addr.clone()),
+        &arbiter_addr,
         &token_contract,
         &amounts,
-        &false,
+        &true,
     );
 
-    escrow_client.raise_dispute(&client_addr, &p_id);
-    escrow_client.resolve_dispute_multisig(&p_id, &g1, &g2, &1000, &0, &None);
+    token_admin_client.mint(&oracle_addr, &100);
+    escrow_client.accrue_yield(&oracle_addr, &p_id, &100);
+
+    let deliverable = String::from_str(&env, "ipfs://QmAutoReleaseYield");
+    env.ledger().set_timestamp(1000);
+    escrow_client.submit_milestone(&p_id, &0, &deliverable);
+
+    // Advance past 7-day timelock
+    env.ledger().set_timestamp(1000 + 7 * 86_400 + 1);
+    // Attacker passes Some(attacker_addr) as platform override — must be ignored (#393)
+    escrow_client.auto_release_milestone(&p_id, &0, &Some(attacker_addr.clone()));
+
+    assert_eq!(token_client.balance(&attacker_addr), 0);
+    assert_eq!(token_client.balance(&treasury_addr), 30);
+    assert_eq!(token_client.balance(&client_addr), 70);
+    assert_eq!(token_client.balance(&freelancer_addr), 1000);
 }
 
 #[test]
-fn test_project_can_opt_into_global_arbiter_pool() {
+fn test_split_70_30_large_i128_no_overflow() {
+    let max = i128::MAX;
+    let (share_70, share_30) = crate::split_70_30(max);
+    assert_eq!(share_70 + share_30, max);
+    assert_eq!(share_70, (max / 100) * 70 + ((max % 100) * 70) / 100);
+
+    let near_max = i128::MAX - 99;
+    let (s70, s30) = crate::split_70_30(near_max);
+    assert_eq!(s70 + s30, near_max);
+
+    assert_eq!(crate::split_70_30(0), (0, 0));
+    assert_eq!(crate::split_70_30(1), (0, 1));
+    assert_eq!(crate::split_70_30(99), (69, 30));
+    assert_eq!(crate::split_70_30(100), (70, 30));
+    assert_eq!(crate::split_70_30(1000), (700, 300));
+}
+
+#[test]
+#[should_panic(expected = "Timestamp overflow")]
+fn test_auto_release_timestamp_overflow_panics() {
     let env = Env::default();
     env.mock_all_auths();
 
-    let contract_id = env.register_contract(None, TrustPayEscrow);
+    let contract_id = env.register(TrustPayEscrow, ());
     let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
 
-    let admin = Address::generate(&env);
-    escrow_client.initialize(&admin, &None);
-
-    let g1 = Address::generate(&env);
-    let g2 = Address::generate(&env);
-    let mut global = Vec::new(&env);
-    global.push_back(g1.clone());
-    global.push_back(g2.clone());
-    escrow_client.set_approved_arbiters(&global);
-
+    let admin_addr = Address::generate(&env);
     let client_addr = Address::generate(&env);
     let freelancer_addr = Address::generate(&env);
-    let a1 = Address::generate(&env);
-    let a2 = Address::generate(&env);
-
+    let arbiter_addr = Address::generate(&env);
     let token_admin = Address::generate(&env);
-    let token_contract = env.register_stellar_asset_contract(token_admin);
-    token::StellarAssetClient::new(&env, &token_contract).mint(&client_addr, &1000);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
 
     let mut amounts = Vec::new(&env);
     amounts.push_back(1000);
-    let mut panel = Vec::new(&env);
-    panel.push_back(a1);
-    panel.push_back(a2);
 
-    let p_id = escrow_client.create_project_multisig(
+    let p_id = escrow_client.create_project(
         &client_addr,
         &Some(freelancer_addr),
-        &panel,
+        &arbiter_addr,
         &token_contract,
         &amounts,
         &false,
     );
 
-    assert!(!escrow_client.is_authorized_arbiter(&p_id, &g1));
-    escrow_client.set_use_global_arbiter_pool(&p_id, &true);
-    assert!(escrow_client.is_authorized_arbiter(&p_id, &g1));
+    env.ledger().set_timestamp(u64::MAX - 10);
+    let deliverable = String::from_str(&env, "ipfs://QmOverflowTest");
+    escrow_client.submit_milestone(&p_id, &0, &deliverable);
 
-    escrow_client.raise_dispute(&client_addr, &p_id);
-    escrow_client.resolve_dispute_multisig(&p_id, &g1, &g2, &500, &500, &None);
-    assert_eq!(escrow_client.get_project(&p_id).state, ProjectState::Completed);
+    escrow_client.auto_release_milestone(&p_id, &0, &None);
 }
+
+#[test]
+fn test_set_project_arbiters_client_only_when_unassigned() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    use soroban_sdk::IntoVal;
+
+    let env = Env::default();
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let arbiter1 = Address::generate(&env);
+    let arbiter2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    env.mock_all_auths();
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &None,
+        &arbiter1,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+
+    let mut new_arbiters = Vec::new(&env);
+    new_arbiters.push_back(arbiter1.clone());
+    new_arbiters.push_back(arbiter2.clone());
+
+    // Client-only auth succeeds when project.freelancer is None
+    env.mock_auths(&[MockAuth {
+        address: &client_addr,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "set_project_arbiters",
+            args: (p_id, new_arbiters.clone()).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    escrow_client.set_project_arbiters(&p_id, &new_arbiters);
+    let events = env.events().all();
+    assert!(!events.is_empty());
+    let updated = escrow_client.get_project(&p_id);
+    assert_eq!(updated.arbiters, new_arbiters);
+}
+
+#[test]
+#[should_panic]
+fn test_set_project_arbiters_fails_without_freelancer_cosig() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    use soroban_sdk::IntoVal;
+
+    let env = Env::default();
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter1 = Address::generate(&env);
+    let arbiter2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    env.mock_all_auths();
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter1,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+
+    let mut new_arbiters = Vec::new(&env);
+    new_arbiters.push_back(arbiter1);
+    new_arbiters.push_back(arbiter2);
+
+    // Only client authorizes — must fail once freelancer is assigned
+    env.mock_auths(&[MockAuth {
+        address: &client_addr,
+        invoke: &MockAuthInvoke {
+            contract: &contract_id,
+            fn_name: "set_project_arbiters",
+            args: (p_id, new_arbiters.clone()).into_val(&env),
+            sub_invokes: &[],
+        },
+    }]);
+
+    escrow_client.set_project_arbiters(&p_id, &new_arbiters);
+}
+
+#[test]
+fn test_set_project_arbiters_succeeds_with_client_and_freelancer_cosig() {
+    use soroban_sdk::testutils::{MockAuth, MockAuthInvoke};
+    use soroban_sdk::IntoVal;
+
+    let env = Env::default();
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter1 = Address::generate(&env);
+    let arbiter2 = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    env.mock_all_auths();
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &Some(freelancer_addr.clone()),
+        &arbiter1,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+
+    let mut new_arbiters = Vec::new(&env);
+    new_arbiters.push_back(arbiter1);
+    new_arbiters.push_back(arbiter2);
+
+    // Both client and freelancer co-authorize
+    env.mock_auths(&[
+        MockAuth {
+            address: &client_addr,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "set_project_arbiters",
+                args: (p_id, new_arbiters.clone()).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+        MockAuth {
+            address: &freelancer_addr,
+            invoke: &MockAuthInvoke {
+                contract: &contract_id,
+                fn_name: "set_project_arbiters",
+                args: (p_id, new_arbiters.clone()).into_val(&env),
+                sub_invokes: &[],
+            },
+        },
+    ]);
+
+    escrow_client.set_project_arbiters(&p_id, &new_arbiters);
+    let events = env.events().all();
+    assert!(!events.is_empty());
+    let updated = escrow_client.get_project(&p_id);
+    assert_eq!(updated.arbiters, new_arbiters);
+}
+
+#[test]
+fn test_accrue_yield_without_balance_reverts_atomically() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let p_id = escrow_client.create_project(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &true,
+    );
+
+    // Oracle has 0 tokens — accrue_yield must fail atomically without mutating state
+    let res = escrow_client.try_accrue_yield(&oracle_addr, &p_id, &500);
+    assert!(res.is_err());
+
+    let project = escrow_client.get_project(&p_id);
+    assert_eq!(project.accrued_yield, 0);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 1000);
+}
+
+#[test]
+fn test_accrue_yield_cross_project_principal_drain_prevented() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let oracle_addr = Address::generate(&env);
+    let treasury_addr = Address::generate(&env);
+    let client_a = Address::generate(&env);
+    let freelancer_a = Address::generate(&env);
+    let client_b = Address::generate(&env);
+    let freelancer_b = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &Some(oracle_addr.clone()));
+    escrow_client.set_treasury(&treasury_addr);
+
+    token_admin_client.mint(&client_a, &1000);
+    token_admin_client.mint(&client_b, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    let project_a = escrow_client.create_project(
+        &client_a,
+        &Some(freelancer_a.clone()),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &true,
+    );
+    let project_b = escrow_client.create_project(
+        &client_b,
+        &Some(freelancer_b.clone()),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+    );
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 2000);
+
+    // Accrue 500 yield on Project A backed by actual token deposit from oracle
+    token_admin_client.mint(&oracle_addr, &500);
+    escrow_client.accrue_yield(&oracle_addr, &project_a, &500);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 2500);
+    assert_eq!(token_client.balance(&contract_id), 2500);
+
+    // Settle Project A completely
+    let deliverable = String::from_str(&env, "ipfs://QmProjectA");
+    escrow_client.submit_milestone(&project_a, &0, &deliverable);
+    escrow_client.approve_milestone(&project_a, &0, &None);
+
+    // Project A payouts: 1000 to freelancer_a, 350 (70%) to client_a, 150 (30%) to treasury
+    assert_eq!(token_client.balance(&freelancer_a), 1000);
+    assert_eq!(token_client.balance(&client_a), 350);
+    assert_eq!(token_client.balance(&treasury_addr), 150);
+
+    // Project B's 1000 principal remains 100% intact and withdrawable
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 1000);
+    assert_eq!(token_client.balance(&contract_id), 1000);
+
+    let deliverable_b = String::from_str(&env, "ipfs://QmProjectB");
+    escrow_client.submit_milestone(&project_b, &0, &deliverable_b);
+    escrow_client.approve_milestone(&project_b, &0, &None);
+
+    assert_eq!(token_client.balance(&freelancer_b), 1000);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 0);
+    assert_eq!(token_client.balance(&contract_id), 0);
+}
+
+#[test]
+fn test_claim_expired_pending_funds_succeeds_past_deadline_and_grace() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(400);
+    amounts.push_back(600);
+
+    env.ledger().set_timestamp(1000);
+    let deadline: u64 = 5000;
+    let p_id = escrow_client.create_project_with_deadline(
+        &client_addr,
+        &Some(freelancer_addr.clone()),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+        &Some(deadline),
+    );
+
+    // Freelancer completes milestone 0, then ghosts milestone 1
+    let deliverable = String::from_str(&env, "ipfs://QmMilestone0");
+    escrow_client.submit_milestone(&p_id, &0, &deliverable);
+    escrow_client.approve_milestone(&p_id, &0, &None);
+    assert_eq!(token_client.balance(&freelancer_addr), 400);
+
+    // Advance past deadline + 7-day grace period
+    env.ledger().set_timestamp(deadline + 7 * 86_400 + 1);
+    escrow_client.claim_expired_pending_funds(&p_id);
+
+    assert_eq!(token_client.balance(&client_addr), 600);
+    assert_eq!(escrow_client.get_locked_liability(&token_contract), 0);
+    let project = escrow_client.get_project(&p_id);
+    assert_eq!(project.remaining_amount, 0);
+    assert_eq!(project.state, ProjectState::Completed);
+}
+
+#[test]
+#[should_panic(expected = "Deadline grace period has not elapsed")]
+fn test_claim_expired_pending_funds_blocked_before_grace_period() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    env.ledger().set_timestamp(1000);
+    let deadline: u64 = 5000;
+    let p_id = escrow_client.create_project_with_deadline(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+        &Some(deadline),
+    );
+
+    // Exactly at deadline + grace_period (not past it)
+    env.ledger().set_timestamp(deadline + 7 * 86_400);
+    escrow_client.claim_expired_pending_funds(&p_id);
+}
+
+#[test]
+#[should_panic(expected = "Cannot claim while a milestone is submitted for review")]
+fn test_claim_expired_pending_funds_blocked_when_milestone_submitted() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    env.ledger().set_timestamp(1000);
+    let deadline: u64 = 5000;
+    let p_id = escrow_client.create_project_with_deadline(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+        &Some(deadline),
+    );
+
+    // Freelancer submits deliverable before deadline
+    env.ledger().set_timestamp(4000);
+    let deliverable = String::from_str(&env, "ipfs://QmSubmittedBeforeDeadline");
+    escrow_client.submit_milestone(&p_id, &0, &deliverable);
+
+    // Advance past deadline + grace period — client must still be blocked
+    env.ledger().set_timestamp(deadline + 7 * 86_400 + 1);
+    escrow_client.claim_expired_pending_funds(&p_id);
+}
+
+#[test]
+fn test_extend_deadline_moves_expiry_forward() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(TrustPayEscrow, ());
+    let escrow_client = TrustPayEscrowClient::new(&env, &contract_id);
+
+    let admin_addr = Address::generate(&env);
+    let client_addr = Address::generate(&env);
+    let freelancer_addr = Address::generate(&env);
+    let arbiter_addr = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let token_contract = env.register_stellar_asset_contract_v2(token_admin).address();
+    let token_admin_client = token::StellarAssetClient::new(&env, &token_contract);
+    let token_client = token::Client::new(&env, &token_contract);
+
+    escrow_client.initialize(&admin_addr, &None);
+    token_admin_client.mint(&client_addr, &1000);
+
+    let mut amounts = Vec::new(&env);
+    amounts.push_back(1000);
+
+    env.ledger().set_timestamp(1000);
+    let p_id = escrow_client.create_project_with_deadline(
+        &client_addr,
+        &Some(freelancer_addr),
+        &arbiter_addr,
+        &token_contract,
+        &amounts,
+        &false,
+        &Some(5000),
+    );
+
+    // Client extends deadline to 10_000
+    escrow_client.extend_deadline(&p_id, &10_000);
+    assert_eq!(escrow_client.get_project(&p_id).deadline, Some(10_000));
+
+    // Claiming past old deadline + grace fails
+    env.ledger().set_timestamp(5000 + 7 * 86_400 + 1);
+    assert!(escrow_client.try_claim_expired_pending_funds(&p_id).is_err());
+
+    // Claiming past new deadline + grace succeeds
+    env.ledger().set_timestamp(10_000 + 7 * 86_400 + 1);
+    escrow_client.claim_expired_pending_funds(&p_id);
+    assert_eq!(token_client.balance(&client_addr), 1000);
+}
+
+

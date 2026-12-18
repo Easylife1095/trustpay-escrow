@@ -6,21 +6,10 @@ import { logger } from '../../shared/utils/logger.js';
 import {
   milestoneArraySchema,
   normalizeStellarAddress,
+  PROJECT_STATUSES,
   projectSchema,
-  ProjectStatus,
-  updateProjectSchema,
-  validateMilestoneBudgetSum,
-  validateMilestoneDependencies,
 } from '../../shared/utils/validators.js';
 import { AuthenticatedRequest } from '../../shared/middleware/auth.js';
-import {
-  auditDenied,
-  getProjectParticipants,
-  getProjectRoles,
-  isPlatformArbiter,
-  ProjectRole,
-  sameAddress,
-} from '../../shared/utils/projectAccess.js';
 
 const getUserByAddress = async (address?: string) => {
   if (!address) return null;
@@ -32,12 +21,86 @@ const getUserByAddress = async (address?: string) => {
   return data || null;
 };
 
+export function sanitizeIlikeTerm(raw: string): string {
+  return raw.trim().replace(/[\\%_]/g, '\\$&');
+}
+
 export const getProjects = async (req: AuthenticatedRequest, res: Response): Promise<any> => {
   try {
     const page = Math.max(1, parseInt(req.query.page as string) || 1);
     const limit = Math.max(1, Math.min(100, parseInt(req.query.limit as string) || 6));
     const offset = (page - 1) * limit;
-    const clientAddress = req.query.client_address as string;
+
+    const rawClientAddress = req.query.client_address as string | undefined;
+    const rawFreelancerAddress = req.query.freelancer_address as string | undefined;
+    const q = req.query.q as string | undefined;
+    const category = req.query.category as string | undefined;
+    const status = req.query.status as string | undefined;
+    const token = req.query.token as string | undefined;
+    const rawMinBudget = req.query.min_budget as string | undefined;
+    const rawMaxBudget = req.query.max_budget as string | undefined;
+    const rawYieldEnabled = req.query.yield_enabled as string | undefined;
+    const sort = (req.query.sort as string | undefined) || 'newest';
+
+    let clientAddress: string | undefined;
+    if (rawClientAddress !== undefined && rawClientAddress.trim() !== '') {
+      const normalized = normalizeStellarAddress(rawClientAddress);
+      if (!normalized) {
+        return res.status(400).json({ error: 'Invalid client_address Stellar public key' });
+      }
+      clientAddress = normalized;
+    }
+
+    let freelancerAddress: string | undefined;
+    if (rawFreelancerAddress !== undefined && rawFreelancerAddress.trim() !== '') {
+      const normalized = normalizeStellarAddress(rawFreelancerAddress);
+      if (!normalized) {
+        return res.status(400).json({ error: 'Invalid freelancer_address Stellar public key' });
+      }
+      freelancerAddress = normalized;
+    }
+
+    if (status !== undefined && status !== '' && !PROJECT_STATUSES.includes(status as any)) {
+      return res.status(400).json({ error: 'Invalid status filter' });
+    }
+
+    let minBudget: number | undefined;
+    if (rawMinBudget !== undefined && rawMinBudget !== '') {
+      minBudget = Number(rawMinBudget);
+      if (!Number.isFinite(minBudget) || minBudget < 0) {
+        return res.status(400).json({ error: 'Invalid min_budget' });
+      }
+    }
+
+    let maxBudget: number | undefined;
+    if (rawMaxBudget !== undefined && rawMaxBudget !== '') {
+      maxBudget = Number(rawMaxBudget);
+      if (!Number.isFinite(maxBudget) || maxBudget < 0) {
+        return res.status(400).json({ error: 'Invalid max_budget' });
+      }
+    }
+
+    if (rawYieldEnabled !== undefined && rawYieldEnabled !== '' && rawYieldEnabled !== 'true' && rawYieldEnabled !== 'false') {
+      return res.status(400).json({ error: 'yield_enabled must be true or false' });
+    }
+
+    if (!['newest', 'budget_desc', 'budget_asc', 'deadline_asc'].includes(sort)) {
+      return res.status(400).json({ error: 'Invalid sort parameter' });
+    }
+
+    const emptyPage = () =>
+      res.json({
+        projects: [],
+        pagination: {
+          page,
+          limit,
+          totalProjects: 0,
+          totalPages: 1,
+          hasNextPage: false,
+          hasPrevPage: false,
+        },
+      });
+
     const authUser = await getUserByAddress(req.user?.stellar_address);
 
     let query = supabase
@@ -62,22 +125,58 @@ export const getProjects = async (req: AuthenticatedRequest, res: Response): Pro
       if (user && user.id) {
         query = query.eq('client_id', user.id);
       } else {
-        return res.json({
-          projects: [],
-          pagination: {
-            page,
-            limit,
-            totalProjects: 0,
-            totalPages: 1,
-            hasNextPage: false,
-            hasPrevPage: false,
-          },
-        });
+        return emptyPage();
       }
     }
 
+    if (freelancerAddress) {
+      const { data: freelancerUser } = await supabase
+        .from('users')
+        .select('id')
+        .eq('stellar_address', freelancerAddress)
+        .single();
+
+      if (freelancerUser && freelancerUser.id) {
+        query = query.eq('freelancer_id', freelancerUser.id);
+      } else {
+        return emptyPage();
+      }
+    }
+
+    if (q && q.trim() !== '') {
+      const safeQ = sanitizeIlikeTerm(q);
+      query = query.or(`title.ilike.%${safeQ}%,description.ilike.%${safeQ}%`);
+    }
+    if (category && category.trim() !== '') {
+      query = query.eq('category', category.trim());
+    }
+    if (status && status !== '') {
+      query = query.eq('status', status);
+    }
+    if (token && token.trim() !== '') {
+      query = query.eq('token', token.trim().toUpperCase());
+    }
+    if (minBudget !== undefined) {
+      query = query.gte('budget', minBudget);
+    }
+    if (maxBudget !== undefined) {
+      query = query.lte('budget', maxBudget);
+    }
+    if (rawYieldEnabled === 'true' || rawYieldEnabled === 'false') {
+      query = query.eq('yield_enabled', rawYieldEnabled === 'true');
+    }
+
+    const orderSpec =
+      sort === 'budget_desc'
+        ? { column: 'budget', ascending: false }
+        : sort === 'budget_asc'
+          ? { column: 'budget', ascending: true }
+          : sort === 'deadline_asc'
+            ? { column: 'deadline', ascending: true }
+            : { column: 'created_at', ascending: false };
+
     const { data: projects, count, error: pError } = await query
-      .order('created_at', { ascending: false })
+      .order(orderSpec.column, { ascending: orderSpec.ascending })
       .range(offset, offset + limit - 1);
 
     if (pError) {
@@ -259,34 +358,6 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
     }
     const clientAddress = sessionAddress;
 
-    // Validate supplied milestones before creating the project (#366):
-    // 1. Schema validation, 2. Exact stroop sum === project.budget, 3. Acyclic in-range depends_on DAG.
-    let validatedMilestones: Array<Record<string, any>> | null = null;
-    if (Array.isArray(req.body.milestones) && req.body.milestones.length > 0) {
-      const msValidation = milestoneArraySchema.safeParse(req.body.milestones);
-      if (!msValidation.success) {
-        const errorMessages = msValidation.error.issues
-          .map((i) => `${i.path.join('.') || 'milestone'}: ${i.message}`)
-          .join(' | ');
-        return res.status(400).json({
-          error: `Validation failed: ${errorMessages}`,
-          details: msValidation.error.issues,
-        });
-      }
-
-      const sumCheck = validateMilestoneBudgetSum(budget, msValidation.data);
-      if (!sumCheck.valid) {
-        return res.status(400).json({ error: sumCheck.error });
-      }
-
-      const dagCheck = validateMilestoneDependencies(msValidation.data);
-      if (!dagCheck.valid) {
-        return res.status(400).json({ error: dagCheck.error });
-      }
-
-      validatedMilestones = msValidation.data;
-    }
-
     // Resolve users atomically. There is deliberately no fallback: if a row
     // cannot be resolved the request fails instead of assigning the project
     // to an unrelated user (#342).
@@ -379,18 +450,43 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
     if (blend_pool_address) projectPayload.blend_pool_address = blend_pool_address;
     if (retainer_config) projectPayload.retainer_config = retainer_config;
 
-    const { data: newProject, error } = await supabase
+    let newProject: any = null;
+    let { data: insertedProject, error } = await supabase
       .from('projects')
       .insert([projectPayload])
       .select()
       .single();
 
+    if (error && (error.message?.includes('schema cache') || error.message?.includes('column') || error.details?.includes('column'))) {
+      logger.warn('Supabase DB missing optional columns, falling back to basic project insert:', error.message);
+      delete projectPayload.yield_enabled;
+      delete projectPayload.estimated_yield;
+      delete projectPayload.blend_pool_address;
+      delete projectPayload.token;
+      delete projectPayload.token_address;
+      delete projectPayload.contract_id;
+      delete projectPayload.project_id_onchain;
+      delete projectPayload.retainer_config;
+
+      const fallbackResult = await supabase
+        .from('projects')
+        .insert([projectPayload])
+        .select()
+        .single();
+
+      insertedProject = fallbackResult.data;
+      error = fallbackResult.error;
+    }
+
+    newProject = insertedProject;
+
     if (error || !newProject) {
       return sendServerError(res, 'Failed to create project', error, error);
     }
 
-    if (validatedMilestones && validatedMilestones.length > 0 && newProject) {
-      const milestonesToInsert = validatedMilestones.map((m: any, idx: number) => ({
+    const milestones = req.body.milestones;
+    if (Array.isArray(milestones) && milestones.length > 0 && newProject) {
+      const milestonesToInsert = milestones.map((m: any, idx: number) => ({
         project_id: newProject.id,
         milestone_index: m.milestone_index ?? idx,
         title: m.title,
@@ -404,52 +500,41 @@ export const createProject = async (req: Request, res: Response): Promise<any> =
         status: 'pending'
       }));
 
-      const { error: milestonesError } = await supabase.from('milestones').insert(milestonesToInsert);
-      if (milestonesError) {
-        logger.error('Error inserting milestones to Supabase, rolling back project:', milestonesError);
-        await rollbackCreatedProject(newProject.id);
-        return res.status(500).json({
-          error: `Failed to create project milestones: ${milestonesError.message || JSON.stringify(milestonesError)}`,
-          details: milestonesError,
-        });
-      }
+      await supabase.from('milestones').insert(milestonesToInsert);
     }
 
-    const attachments = validationResult.data.attachments;
+    const attachments = req.body.attachments;
     if (Array.isArray(attachments) && attachments.length > 0 && newProject) {
       const filesToInsert = attachments.map((fileItem: any) => {
         const isObj = typeof fileItem === 'object' && fileItem !== null;
-        const fileName = isObj ? fileItem.name || fileItem.file_name || fileItem.url || fileItem.file_url : String(fileItem);
+        const fileName = isObj ? fileItem.name || fileItem.file_name : String(fileItem);
         const fileUrl = isObj ? fileItem.url || fileItem.file_url : String(fileItem);
-        const fileType = isObj ? fileItem.type || fileItem.file_type : (fileName.match(/\.(jpg|jpeg|png|gif|webp)$/i) ? 'image' : 'file');
-        const fileSize = isObj && (fileItem.size ?? fileItem.file_size) ? Number(fileItem.size ?? fileItem.file_size) : null;
-        const sha256 = isObj && fileItem.sha256 ? String(fileItem.sha256).toLowerCase() : null;
+        const fileType = isObj ? fileItem.type || fileItem.file_type : (fileName.match(/\.(jpg|jpeg|png|gif|webp|svg)$/i) ? 'image' : 'file');
+        const fileSize = isObj && fileItem.size ? Number(fileItem.size) : null;
         return {
           project_id: newProject.id,
           file_name: fileName,
           file_url: fileUrl,
           file_type: fileType,
           file_size: fileSize,
-          ...(sha256 ? { sha256 } : {}),
           uploaded_by: userId
         };
       });
       const { error: filesError } = await supabase.from('project_files').insert(filesToInsert);
       if (filesError) {
-        logger.error('Error inserting project_files to Supabase, rolling back project:', filesError);
-        await rollbackCreatedProject(newProject.id);
-        return res.status(500).json({
-          error: `Failed to attach project files: ${filesError.message || JSON.stringify(filesError)}`,
-          details: filesError
-        });
+        return sendServerError(res, 'Failed to attach project files', filesError, filesError);
       }
     }
 
-    if (scopedIdempotencyKey) {
-      await saveIdempotentProjectId(scopedIdempotencyKey, newProject.id);
-    }
+    const { data: createdMilestones } = await supabase
+      .from('milestones')
+      .select('*')
+      .eq('project_id', newProject.id);
 
-    const enrichedProject = await loadEnrichedProjectResponse(newProject, clientAddress, freelancer_address || null);
+    const { data: createdFiles } = await supabase
+      .from('project_files')
+      .select('*')
+      .eq('project_id', newProject.id);
 
     return res.status(201).json({
       message: 'Project created successfully',

@@ -3,6 +3,11 @@ import { env } from '../../config/env.js';
 import { redisCache } from '../../config/redis.js';
 import { logger } from '../../shared/utils/logger.js';
 import { realtimeService } from '../../services/realtime.service.js';
+import { normalizeStellarAddress } from '../../shared/utils/validators.js';
+
+function canonicalAddress(address: string): string {
+  return normalizeStellarAddress(address) ?? address.trim().toUpperCase();
+}
 
 export type NotificationInterval = '7d' | '3d' | '24h' | '2h';
 
@@ -153,6 +158,10 @@ export function buildProjectLink(projectId: string): string {
   return `/projects/${projectId}`;
 }
 
+export function buildProjectLink(projectId: string): string {
+  return `/projects/${projectId}`;
+}
+
 export async function createNotification(input: CreateNotificationInput) {
   try {
     if (!input.recipient_address || !input.title || !input.message) {
@@ -160,7 +169,25 @@ export async function createNotification(input: CreateNotificationInput) {
       return null;
     }
 
-    const prefs = await getUserNotificationPreferences(input.recipient_address);
+    const recipientAddress = canonicalAddress(input.recipient_address);
+    const senderAddress = input.sender_address ? canonicalAddress(input.sender_address) : null;
+
+    const { data, error } = await supabase
+      .from('notifications')
+      .insert([
+        {
+          recipient_address: recipientAddress,
+          sender_address: senderAddress,
+          project_id: input.project_id || null,
+          type: input.type,
+          title: input.title,
+          message: input.message,
+          link: input.link || null,
+          is_read: false,
+        },
+      ])
+      .select('*')
+      .single();
 
     // Gate timelock interval reminders by the user's saved interval toggle (#367).
     if (input.interval && prefs.intervals[input.interval] === false) {
@@ -170,42 +197,13 @@ export async function createNotification(input: CreateNotificationInput) {
       return null;
     }
 
-    let createdNotification: any = null;
+    logger.info(`Notification created successfully for recipient ${recipientAddress}: ${input.title}`);
 
-    // Gate in-app DB persistence and SSE push on channels.in_app !== false (#367).
-    if (prefs.channels.in_app !== false) {
-      const { data, error } = await supabase
-        .from('notifications')
-        .insert([
-          {
-            recipient_address: input.recipient_address,
-            sender_address: input.sender_address || null,
-            project_id: input.project_id || null,
-            type: input.type,
-            title: input.title,
-            message: input.message,
-            link: input.link || null,
-            is_read: false,
-          },
-        ])
-        .select('*')
-        .single();
-
-      if (error) {
-        logger.error('Error creating notification in Supabase:', error);
-      } else {
-        createdNotification = data;
-        logger.info(`Notification created successfully for recipient ${input.recipient_address}: ${input.title}`);
-
-        // Push notification in real time to connected SSE clients for this user
-        try {
-          realtimeService.broadcastToUser(input.recipient_address, 'notification', data);
-        } catch (sseErr) {
-          logger.warn('Failed to broadcast notification via SSE:', sseErr);
-        }
-      }
-    } else {
-      logger.info(`Suppressing in-app notification for ${input.recipient_address}: channels.in_app disabled`);
+    // Push notification in real time to connected SSE clients for this user
+    try {
+      realtimeService.broadcastToUser(recipientAddress, 'notification', data);
+    } catch (sseErr) {
+      logger.warn('Failed to broadcast notification via SSE:', sseErr);
     }
 
     // Dispatch outbound Telegram alert when enabled & configured (#367).
@@ -228,12 +226,13 @@ export async function createNotification(input: CreateNotificationInput) {
 }
 
 export async function getUserNotifications(recipientAddress: string, limit = 50) {
+  const canonical = canonicalAddress(recipientAddress);
   try {
     const boundedLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
     const { data: notifications, error } = await supabase
       .from('notifications')
       .select('*')
-      .eq('recipient_address', recipientAddress)
+      .eq('recipient_address', canonical)
       .order('created_at', { ascending: false })
       .limit(boundedLimit);
 

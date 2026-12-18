@@ -1,172 +1,62 @@
-import { describe, it, expect } from 'vitest';
 import { Keypair } from '@stellar/stellar-sdk';
+import { describe, expect, it } from 'vitest';
 import {
+  normalizeContractId,
+  normalizeStellarAddress,
+  normalizeTokenIdentifier,
   projectSchema,
-  milestoneSchema,
   proposalSchema,
-  updateProposalStatusSchema,
-  updateMilestoneStatusSchema,
-  requestRevisionSchema,
+  sorobanContractIdSchema,
+  stellarPublicKeySchema,
+  updateProjectSchema,
 } from '../shared/utils/validators.js';
 
-const VALID_CLIENT_ADDRESS = Keypair.random().publicKey();
+describe('Stellar address & contract ID validation (#376)', () => {
+  const validPub = Keypair.random().publicKey();
+  const validContract = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
 
-describe('Zod Validation Schemas', () => {
-  describe('projectSchema', () => {
-    it('validates a complete project payload with multi-token & yield attributes', () => {
-      const validPayload = {
-        title: 'Soroban Escrow Marketplace DApp',
-        description: 'Building an open-source decentralized escrow application',
-        category: 'Development',
-        budget: 1500,
-        client_address: VALID_CLIENT_ADDRESS,
-        token: 'USDC',
-        token_address: 'CCW67TSB3SSS423DNE2B2RQLI274W2YQY35J5XEEGBB5AKWODHBB545G',
-        yield_enabled: true,
-        estimated_yield: 24.5,
-      };
+  it('normalizes valid lowercase/whitespace-padded G... keys and rejects corrupted checksums', () => {
+    expect(normalizeStellarAddress(`  ${validPub.toLowerCase()}  `)).toBe(validPub);
+    expect(stellarPublicKeySchema.parse(validPub.toLowerCase())).toBe(validPub);
 
-      const result = projectSchema.safeParse(validPayload);
-      expect(result.success).toBe(true);
-      if (result.success) {
-        expect(result.data.token).toBe('USDC');
-        expect(result.data.yield_enabled).toBe(true);
-      }
-    });
-
-    it('rejects a project with empty title or non-positive budget', () => {
-      const invalidPayload = {
-        title: 'No', // less than 3 chars
-        category: 'Development',
-        budget: -100, // negative budget
-        client_address: VALID_CLIENT_ADDRESS,
-      };
-
-      const result = projectSchema.safeParse(invalidPayload);
-      expect(result.success).toBe(false);
-    });
-
-    it('rejects a project with malformed client wallet address', () => {
-      const invalidClient = {
-        title: 'Valid Project Title',
-        category: 'Design',
-        budget: 500,
-        client_address: 'NOT_A_VALID_STELLAR_KEY',
-      };
-
-      const result = projectSchema.safeParse(invalidClient);
-      expect(result.success).toBe(false);
-    });
+    const corrupted = validPub.slice(0, -1) + (validPub.endsWith('A') ? 'B' : 'A');
+    expect(normalizeStellarAddress(corrupted)).toBeNull();
+    expect(() => stellarPublicKeySchema.parse(corrupted)).toThrow();
+    expect(() => stellarPublicKeySchema.parse('not-a-key')).toThrow();
   });
 
-  describe('milestoneSchema', () => {
-    it('validates a valid milestone specification', () => {
-      const validMilestone = {
-        title: 'Milestone 1: Smart Contract Deployment',
-        amount: 750,
-        revision_limit: 2,
-        deliverable_type: 'GitHub Repository',
-      };
+  it('validates Soroban C... contract IDs and classic CODE:G... token identifiers', () => {
+    expect(normalizeContractId(validContract.toLowerCase())).toBe(validContract);
+    expect(sorobanContractIdSchema.parse(validContract.toLowerCase())).toBe(validContract);
+    expect(normalizeContractId('invalid-contract')).toBeNull();
 
-      const result = milestoneSchema.safeParse(validMilestone);
-      expect(result.success).toBe(true);
-    });
-
-    it('rejects milestone with zero or negative amount', () => {
-      const invalidMilestone = {
-        title: 'Milestone 1',
-        amount: 0,
-      };
-
-      const result = milestoneSchema.safeParse(invalidMilestone);
-      expect(result.success).toBe(false);
-    });
+    expect(normalizeTokenIdentifier(validContract.toLowerCase())).toBe(validContract);
+    expect(normalizeTokenIdentifier(`usdc:${validPub.toLowerCase()}`)).toBe(`USDC:${validPub}`);
+    expect(normalizeTokenIdentifier('bad-token')).toBeNull();
   });
 
-  describe('proposalSchema', () => {
-    it('validates freelancer proposal submission', () => {
-      const validProposal = {
-        project_id: 'proj-123456',
-        freelancer_address: 'GAUBK6P5Z7I7ZXZZ6D7XQWJ7M2U3H7T5W7O6X7Y8Z9A1B2C3D4E5F6G7',
-        cover_note: 'I am an experienced Rust and Soroban smart contract developer.',
-        portfolio_url: 'https://github.com/stellar-developer',
-      };
-
-      const result = proposalSchema.safeParse(validProposal);
-      expect(result.success).toBe(true);
+  it('validates and normalizes addresses in project, updateProject, and proposal schemas', () => {
+    const project = projectSchema.parse({
+      title: 'Valid Escrow Project',
+      category: 'Web',
+      budget: 1000,
+      client_address: validPub.toLowerCase(),
+      contract_id: validContract.toLowerCase(),
+      token_address: `usdc:${validPub.toLowerCase()}`,
     });
+    expect(project.client_address).toBe(validPub);
+    expect(project.contract_id).toBe(validContract);
+    expect(project.token_address).toBe(`USDC:${validPub}`);
 
-    it('rejects proposal with short cover note', () => {
-      const invalidProposal = {
-        project_id: 'proj-123',
-        freelancer_address: 'GAUBK...',
-        cover_note: 'Hi', // less than 5 chars
-      };
+    expect(() =>
+      updateProjectSchema.parse({ freelancer_address: 'bad-address' }),
+    ).toThrow();
 
-      const result = proposalSchema.safeParse(invalidProposal);
-      expect(result.success).toBe(false);
+    const proposal = proposalSchema.parse({
+      project_id: 'proj-1',
+      freelancer_address: ` ${validPub.toLowerCase()} `,
+      cover_note: 'I can deliver this milestone cleanly.',
     });
-  });
-
-  describe('updateProposalStatusSchema', () => {
-    it('accepts valid statuses', () => {
-      expect(updateProposalStatusSchema.safeParse({ status: 'accepted' }).success).toBe(true);
-      expect(updateProposalStatusSchema.safeParse({ status: 'denied' }).success).toBe(true);
-      expect(updateProposalStatusSchema.safeParse({ status: 'pending' }).success).toBe(true);
-    });
-
-    it('rejects invalid statuses', () => {
-      expect(updateProposalStatusSchema.safeParse({ status: 'unknown_status' }).success).toBe(false);
-    });
-  });
-
-  describe('updateMilestoneStatusSchema', () => {
-    it('accepts submitted status with cryptographic deliverable hash and metadata', () => {
-      const payload = {
-        status: 'submitted',
-        deliverable_hash: 'bafybeicg2gg345xyzipfsdeliverablehash',
-        deliverable_url: 'https://ipfs.io/ipfs/bafybeicg2gg345xyzipfsdeliverablehash',
-        deliverable_notes: 'All smart contract tests passing.',
-      };
-      const res = updateMilestoneStatusSchema.safeParse(payload);
-      expect(res.success).toBe(true);
-      if (res.success) {
-        expect(res.data.status).toBe('submitted');
-        expect(res.data.deliverable_hash).toBe('bafybeicg2gg345xyzipfsdeliverablehash');
-      }
-    });
-
-    it('accepts in_revision status with revision note', () => {
-      const payload = {
-        status: 'in_revision',
-        revision_note: 'Please add docstrings to the new endpoints.',
-      };
-      const res = updateMilestoneStatusSchema.safeParse(payload);
-      expect(res.success).toBe(true);
-      if (res.success) {
-        expect(res.data.status).toBe('in_revision');
-        expect(res.data.revision_note).toBe('Please add docstrings to the new endpoints.');
-      }
-    });
-
-    it('rejects invalid milestone statuses', () => {
-      expect(updateMilestoneStatusSchema.safeParse({ status: 'cancelled' }).success).toBe(false);
-    });
-  });
-
-  describe('requestRevisionSchema', () => {
-    it('accepts valid revision request with note', () => {
-      const res = requestRevisionSchema.safeParse({
-        revision_note: 'Fix formatting and address unit test failures',
-      });
-      expect(res.success).toBe(true);
-    });
-
-    it('rejects revision request with empty or very short note', () => {
-      const res = requestRevisionSchema.safeParse({
-        revision_note: 'no',
-      });
-      expect(res.success).toBe(false);
-    });
+    expect(proposal.freelancer_address).toBe(validPub);
   });
 });

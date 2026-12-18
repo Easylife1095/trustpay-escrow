@@ -370,6 +370,74 @@ export function normalizeStellarAddress(value: unknown): string | null {
   return StrKey.isValidEd25519PublicKey(normalized) ? normalized : null;
 }
 
+export function normalizeContractId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toUpperCase();
+  return StrKey.isValidContract(normalized) ? normalized : null;
+}
+
+export function normalizeTokenIdentifier(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const upper = trimmed.toUpperCase();
+  if (StrKey.isValidContract(upper)) return upper;
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx > 0) {
+    const code = trimmed.slice(0, colonIdx).trim();
+    const issuer = trimmed.slice(colonIdx + 1).trim().toUpperCase();
+    if (/^[A-Za-z0-9]{1,12}$/.test(code) && StrKey.isValidEd25519PublicKey(issuer)) {
+      return `${code.toUpperCase()}:${issuer}`;
+    }
+  }
+  return null;
+}
+
+export const stellarPublicKeySchema = z
+  .string()
+  .transform((v) => v.trim().toUpperCase())
+  .refine((v) => StrKey.isValidEd25519PublicKey(v), {
+    message: 'Must be a valid Stellar G... public key',
+  });
+
+export const sorobanContractIdSchema = z
+  .string()
+  .transform((v) => v.trim().toUpperCase())
+  .refine((v) => StrKey.isValidContract(v), {
+    message: 'Must be a valid Soroban C... contract ID',
+  });
+
+const optionalContractId = (label: string) =>
+  z
+    .string()
+    .optional()
+    .transform((v, ctx): string | undefined => {
+      if (v === undefined || v.trim() === '') return undefined;
+      const normalized = normalizeContractId(v);
+      if (!normalized) {
+        ctx.addIssue({ code: 'custom', message: `${label} must be a valid Soroban C... contract ID` });
+        return z.NEVER;
+      }
+      return normalized;
+    });
+
+const optionalTokenAddress = () =>
+  z
+    .string()
+    .optional()
+    .transform((v, ctx): string | undefined => {
+      if (v === undefined || v.trim() === '') return undefined;
+      const normalized = normalizeTokenIdentifier(v);
+      if (!normalized) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'token_address must be a valid C... contract ID or CODE:G... asset identifier',
+        });
+        return z.NEVER;
+      }
+      return normalized;
+    });
+
 /** Optional Stellar `G...` public key, normalized to uppercase; empty string is treated as absent. */
 const optionalStellarAddress = (label: string) =>
   z
@@ -401,13 +469,13 @@ export const projectSchema = z.object({
   client_address: optionalStellarAddress('Client wallet address'),
   freelancer_address: optionalStellarAddress('Freelancer wallet address'),
   status: z.string().optional(),
-  contract_id: z.string().optional(),
+  contract_id: optionalContractId('Contract ID'),
   project_id_onchain: z.union([z.number(), z.string(), z.bigint()]).optional(),
   token: z.enum(['USDC', 'EURC', 'XLM', 'PYUSD']).optional().default('USDC'),
-  token_address: z.string().optional(),
+  token_address: optionalTokenAddress(),
   yield_enabled: z.boolean().optional().default(false),
   estimated_yield: z.number().optional().default(0),
-  blend_pool_address: z.string().optional(),
+  blend_pool_address: optionalContractId('Blend pool address'),
   retainer_config: z.any().optional(),
   milestones: z.array(z.any()).optional()
 });
@@ -419,10 +487,10 @@ export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
 
 export const updateProjectSchema = z.object({
   status: z.enum(PROJECT_STATUSES).optional(),
-  contract_id: z.string().min(1).optional(),
+  contract_id: optionalContractId('Contract ID'),
   project_id_onchain: z.union([z.number(), z.string().min(1), z.bigint()]).optional(),
-  freelancer_address: z.string().min(1).optional(),
-  arbiter_address: z.string().min(1).optional(),
+  freelancer_address: optionalStellarAddress('Freelancer wallet address'),
+  arbiter_address: optionalStellarAddress('Arbiter wallet address'),
 });
 
 export type UpdateProjectData = z.infer<typeof updateProjectSchema>;
@@ -444,7 +512,7 @@ export type MilestoneFormData = z.infer<typeof milestoneSchema>;
 
 export const proposalSchema = z.object({
   project_id: z.string().min(1, 'Project ID is required'),
-  freelancer_address: z.string().min(1, 'Freelancer wallet address is required'),
+  freelancer_address: stellarPublicKeySchema,
   cover_note: z.string().min(5, 'Cover note must be at least 5 characters'),
   portfolio_url: z.string().url('Invalid portfolio URL').optional().or(z.literal('')),
 });
